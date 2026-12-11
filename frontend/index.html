@@ -1,0 +1,456 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>The Fog Library — AI Books &amp; Reading Assistant</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+Khmer:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="/css/styles.css">
+</head>
+<body>
+  <!-- LOGIN / SIGN UP FIRST SCREEN -->
+  <main id="authGate" class="auth-gate" hidden>
+    <div class="auth-card">
+      <div class="auth-brand">
+        <span class="brand-glyph" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/>
+            <path d="M8 7h8M8 11h6"/>
+          </svg>
+        </span>
+        <div>
+          <h1>The Fog Library</h1>
+          <p class="muted">AI Librarian &amp; Searchable Book Archive</p>
+        </div>
+      </div>
+
+      <div class="seg-tabs">
+        <button type="button" id="gateLoginTab" class="seg-btn active">Log in</button>
+        <button type="button" id="gateRegisterTab" class="seg-btn">Sign up</button>
+      </div>
+
+      <form id="gateAuthForm" class="stack-form">
+        <label id="gateNameRow" hidden>
+          <span>Full name</span>
+          <input type="text" id="gateName" autocomplete="name" placeholder="Your name">
+        </label>
+        <label>
+          <span>Email</span>
+          <input type="email" id="gateEmail" autocomplete="email" required placeholder="you@example.com">
+        </label>
+        <label>
+          <span>Password</span>
+          <input type="password" id="gatePassword" autocomplete="current-password" required minlength="6" placeholder="At least 6 characters">
+        </label>
+        <p id="gateErr" class="err" role="alert"></p>
+        <button type="submit" id="gateSubmitBtn" class="btn-primary full">Log in</button>
+      </form>
+
+      <div class="divider"><span>or</span></div>
+      <button type="button" id="gateGuestBtn" class="btn-ghost full">Continue as Guest Reader</button>
+    </div>
+  </main>
+
+  <!-- MAIN POST-LOGIN WORKSPACE -->
+  <div id="appShell" class="app-shell" hidden>
+    <!-- SLEEK SIDEBAR -->
+    <aside id="sidebar" class="sidebar" aria-label="Library navigation">
+      <div class="sidebar-top">
+        <button type="button" id="brandHomeBtn" class="sidebar-brand" title="New chat">
+          <span class="brand-glyph sm" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/>
+            </svg>
+          </span>
+          <span class="brand-text">Fog Library</span>
+        </button>
+
+        <div class="sidebar-top-icons">
+          <button type="button" id="openQuickSearchBtn" class="icon-btn" title="Quick search (Ctrl+K)" aria-label="Quick search">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+            </svg>
+          </button>
+          <button type="button" id="collapseSidebarBtn" class="icon-btn" title="Toggle sidebar" aria-label="Toggle sidebar">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <nav class="sidebar-nav">
+        <button type="button" id="navNewChat" class="nav-item active">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/>
+          </svg>
+          <span>New chat</span>
+        </button>
+        <button type="button" id="navLibrary" class="nav-item">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="m16 6 4 14"/><path d="M12 6v14"/><path d="M8 8v12"/><path d="M4 4v16"/>
+          </svg>
+          <span>Library</span>
+          <span class="nav-badge" id="navBooksCount">0</span>
+        </button>
+        <button type="button" id="navAddBook" class="nav-item">
+          <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M5 12h14"/><path d="M12 5v14"/>
+          </svg>
+          <span>Add Book</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-scroll">
+        <div class="side-section">
+          <div class="side-section-label">Recent</div>
+          <div id="recentChatsList" class="side-list"></div>
+        </div>
+      </div>
+
+      <!-- BOTTOM-PINNED ACCOUNT BAR -->
+      <div class="sidebar-footer">
+        <button type="button" id="accountProfileBtn" class="account-tile" title="Account settings">
+          <span id="accountAvatar" class="avatar">R</span>
+          <span class="account-meta">
+            <strong id="accountNameText">Reader</strong>
+            <small id="accountSubText">Transformer AI</small>
+          </span>
+        </button>
+        <div class="footer-actions">
+          <button type="button" id="themeToggleBtn" class="icon-btn" title="Switch light / dark theme" aria-label="Switch theme">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>
+            </svg>
+          </button>
+          <button type="button" id="openSettingsBtn" class="icon-btn" title="AI Model &amp; Search Settings" aria-label="Settings">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- MAIN STAGE -->
+    <div class="main-stage">
+      <header class="stage-topbar">
+        <div class="stage-topbar-left">
+          <button type="button" id="expandSidebarBtn" class="icon-btn" title="Open sidebar" aria-label="Open sidebar">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+              <rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>
+            </svg>
+          </button>
+          <button type="button" id="modelPillBtn" class="model-pill" title="Select Transformer model">
+            <span id="modelPillLabel">Fog Librarian</span>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="m6 9 6 6 6-6"/>
+            </svg>
+          </button>
+        </div>
+
+        <div class="stage-topbar-right">
+          <button type="button" id="topQuickSearchBtn" class="top-search-pill">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+            </svg>
+            <span>Search books &amp; chapters…</span>
+            <kbd>Ctrl+K</kbd>
+          </button>
+        </div>
+      </header>
+
+      <!-- VIEW 1: CHAT (HERO LANDING + MULTI-TURN CONVERSATION) -->
+      <section id="view-chat" class="chat-view is-hero">
+        <div id="chatMessages" class="chat-messages"></div>
+
+        <div class="composer-shell">
+          <div id="heroHeader" class="hero-header">
+            <h1>What’s on your mind to read today?</h1>
+            <p class="hero-sub">Chat naturally about what you want to read, or search inside any book and chapter—spoiler-safe.</p>
+          </div>
+
+          <form id="composerForm" class="composer-card">
+            <textarea id="composerInput" rows="3" placeholder="Ask what to read, search across books, or ask about a specific chapter…" aria-label="Message the AI librarian"></textarea>
+
+            <div class="composer-toolbar">
+              <div class="toolbar-left">
+                <button type="button" id="composerPlusBtn" class="circle-icon-btn" title="Upload or add a book" aria-label="Add book">
+                  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M5 12h14"/><path d="M12 5v14"/>
+                  </svg>
+                </button>
+
+                <select id="scopeBookSelect" class="pill-select" aria-label="Book scope">
+                  <option value="">All Books</option>
+                </select>
+
+                <select id="scopeChapterSelect" class="pill-select" aria-label="Chapter scope" hidden>
+                  <option value="">All Unlocked Chapters</option>
+                </select>
+
+                <button type="button" id="spoilerPillBtn" class="pill-chip" hidden title="Adjust reading bookmark">
+                  <span id="spoilerPillText">Ch. 2</span>
+                </button>
+
+                <button type="button" id="langPillBtn" class="pill-chip" title="Switch answer language">
+                  <span id="langPillText">EN</span>
+                </button>
+              </div>
+
+              <div class="toolbar-right">
+                <select id="retrievalModeSelect" class="pill-select subtle" aria-label="Search mode" title="Search retrieval mode">
+                  <option value="hybrid">Hybrid</option>
+                  <option value="semantic">Semantic</option>
+                  <option value="lexical">Exact</option>
+                </select>
+
+                <button type="submit" id="composerSendBtn" class="send-btn" title="Send message" aria-label="Send message">
+                  <svg id="sendIcon" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>
+                  </svg>
+                </button>
+              </div>
+            </div>
+          </form>
+
+          <div id="heroExtras" class="hero-extras">
+            <div id="starterPrompts" class="starter-prompts"></div>
+            <div class="shelf-head"><span id="shelfLabel">Continue reading</span><button type="button" id="shelfSeeAllBtn" class="link-btn">Library →</button></div>
+            <div id="continueStrip" class="cover-shelf"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: LIBRARY GRID & BOOKSHELF -->
+      <section id="view-library" class="library-view" hidden>
+        <div class="view-container">
+          <div class="library-head">
+            <div>
+              <h2>Library</h2>
+              <p class="muted" id="libraryCountLine">Your books</p>
+            </div>
+            <div class="row">
+              <input type="search" id="librarySearchInput" class="search-input" placeholder="Search title or author…">
+              <select id="librarySortSelect" class="pill-select" aria-label="Sort books"><option value="default">Featured</option><option value="title">Title A–Z</option><option value="author">Author A–Z</option><option value="progress">In progress</option></select>
+              <button type="button" id="libAddBookBtn" class="btn-primary">+ Add Book</button>
+            </div>
+          </div>
+
+          <div id="genreChips" class="genre-chips"></div>
+          <div id="libraryGrid" class="library-grid"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: DISTRACTION-FREE CHAPTER READER -->
+      <section id="view-reader" class="reader-view" hidden>
+        <div class="reader-topbar">
+          <div class="row">
+            <button type="button" id="readerBackBtn" class="btn-ghost sm">← Back to Chat</button>
+            <button type="button" id="readerToLibraryBtn" class="btn-ghost sm">Library</button>
+            <select id="readerChapterSelect" class="pill-select" aria-label="Jump to chapter"></select>
+          </div>
+          <div class="row">
+            <button type="button" id="readerBookmarkBtn" class="btn-ghost sm" hidden></button>
+            <button type="button" id="readerAskChapBtn" class="btn-primary sm">Ask AI About Chapter</button>
+            <button type="button" id="readerGlossaryBtn" class="btn-ghost sm">Glossary</button>
+            <button type="button" id="readerAddChapBtn" class="btn-ghost sm">+ Chapter</button>
+            <button type="button" id="fontDecBtn" class="icon-btn" title="Smaller text">A-</button>
+            <button type="button" id="fontIncBtn" class="icon-btn" title="Larger text">A+</button>
+          </div>
+        </div>
+
+        <div id="readerContentWrap" class="reader-content-wrap"></div>
+      </section>
+    </div>
+  </div>
+
+  <!-- MODAL: QUICK SEARCH (CTRL+K) -->
+  <dialog id="quickSearchModal" class="modal wide">
+    <div class="modal-head">
+      <input type="search" id="quickSearchInput" class="quick-modal-input" placeholder="Search across all unlocked books, chapters, and passages…" autocomplete="off">
+      <button type="button" class="icon-btn" data-close="quickSearchModal">✕</button>
+    </div>
+    <div id="quickSearchResults" class="quick-results-body">
+      <p class="muted">Type at least 2 characters to search titles, chapters, and passages instantly.</p>
+    </div>
+  </dialog>
+
+  <!-- MODAL: SPOILER SHIELD BOOKMARK POPOVER -->
+  <dialog id="bookmarkModal" class="modal">
+    <div class="modal-head">
+      <h3>Reading Bookmark &amp; Spoiler Shield</h3>
+      <button type="button" class="icon-btn" data-close="bookmarkModal">✕</button>
+    </div>
+    <div class="stack-form">
+      <p id="bmBookTitle" class="muted"></p>
+      <label class="row between">
+        <span>Read up to: <strong id="bmStageLabel">Chapter 2</strong></span>
+        <label class="switch-row">
+          <input type="checkbox" id="bmShieldToggle" checked>
+          <span>Spoiler Shield ON</span>
+        </label>
+      </label>
+      <input type="range" id="bmSlider" min="0" max="7" step="1" value="2">
+      <p id="bmSummaryBox" class="muted small"></p>
+      <div class="row end">
+        <button type="button" class="btn-primary" data-close="bookmarkModal">Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- MODAL: BOOK GLOSSARY (UNLOCKED CATALOG) -->
+  <dialog id="glossaryModal" class="modal wide">
+    <div class="modal-head">
+      <h3 id="glossaryTitle">Book Glossary</h3>
+      <button type="button" class="icon-btn" data-close="glossaryModal">✕</button>
+    </div>
+    <div id="glossaryBody" class="glossary-grid"></div>
+  </dialog>
+
+  <!-- MODAL: ADD / UPLOAD / IMPORT BOOK -->
+  <dialog id="addBookModal" class="modal wide">
+    <div class="modal-head">
+      <h3>Add Book to Library</h3>
+      <button type="button" class="icon-btn" data-close="addBookModal">✕</button>
+    </div>
+    <div class="seg-tabs three" style="margin-bottom:14px">
+      <button type="button" id="tabUploadMode" class="seg-btn active">Upload File</button>
+      <button type="button" id="tabManualMode" class="seg-btn">Write Manually</button>
+      <button type="button" id="tabGutenbergMode" class="seg-btn">Project Gutenberg</button>
+    </div>
+
+    <form id="uploadBookForm" class="stack-form">
+      <label><span>Book file (.pdf, .txt, .md)</span><input type="file" id="uploadFileInput" accept=".pdf,.txt,.md,.markdown" required></label>
+      <div class="two-col">
+        <label><span>Title (optional)</span><input type="text" id="uploadTitleInput" placeholder="Auto from filename"></label>
+        <label><span>Author</span><input type="text" id="uploadAuthorInput" placeholder="Author name"></label>
+      </div>
+      <div class="two-col">
+        <label><span>Genre</span><input type="text" id="uploadGenreInput" placeholder="e.g. Novel, Coursework"></label>
+        <label><span>Description</span><input type="text" id="uploadDescInput" placeholder="Short summary"></label>
+      </div>
+      <p id="uploadErr" class="err"></p>
+      <div class="row end">
+        <button type="button" class="btn-ghost" data-close="addBookModal">Cancel</button>
+        <button type="submit" id="uploadSubmitBtn" class="btn-primary">Upload &amp; Index</button>
+      </div>
+    </form>
+
+    <form id="manualBookForm" class="stack-form" hidden>
+      <div class="two-col">
+        <label><span>Title</span><input type="text" id="manualTitle" required placeholder="Book title"></label>
+        <label><span>Author</span><input type="text" id="manualAuthor" placeholder="Author name"></label>
+      </div>
+      <div class="two-col">
+        <label><span>Genre</span><input type="text" id="manualGenre" placeholder="e.g. Fiction, Notes"></label>
+        <label><span>Cover Accent</span><input type="color" id="manualAccent" value="#5b6bf0"></label>
+      </div>
+      <label><span>Description</span><input type="text" id="manualDesc" placeholder="Short description"></label>
+      <div class="row between">
+        <span class="muted small">Chapters</span>
+        <button type="button" id="addManualChapBtn" class="btn-ghost sm">+ Add Chapter</button>
+      </div>
+      <div id="manualChapsWrap" class="manual-chaps"></div>
+      <p id="manualBookErr" class="err"></p>
+      <div class="row end">
+        <button type="button" class="btn-ghost" data-close="addBookModal">Cancel</button>
+        <button type="submit" id="manualBookSubmitBtn" class="btn-primary">Create Book</button>
+      </div>
+    </form>
+
+    <form id="gutenbergForm" class="stack-form" hidden>
+      <p class="muted small">Import any public-domain book directly by its Project Gutenberg ID (e.g., <code>1342</code> Pride &amp; Prejudice, <code>84</code> Frankenstein, <code>1661</code> Sherlock Holmes, <code>11</code> Alice in Wonderland).</p>
+      <div class="two-col">
+        <label><span>Gutenberg Book ID</span><input type="number" id="gutenbergIdInput" min="1" placeholder="e.g. 11" required></label>
+        <label><span>Genre</span><input type="text" id="gutenbergGenreInput" value="Classic Literature"></label>
+      </div>
+      <div class="two-col">
+        <label><span>Custom Title (optional)</span><input type="text" id="gutenbergTitleInput" placeholder="Auto-detected"></label>
+        <label><span>Custom Author (optional)</span><input type="text" id="gutenbergAuthorInput" placeholder="Auto-detected"></label>
+      </div>
+      <p id="gutenbergErr" class="err"></p>
+      <div class="row end">
+        <button type="button" class="btn-ghost" data-close="addBookModal">Cancel</button>
+        <button type="submit" id="gutenbergSubmitBtn" class="btn-primary">Import &amp; Index</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: ADD CHAPTER -->
+  <dialog id="addChapterModal" class="modal">
+    <div class="modal-head">
+      <h3>Add Chapter</h3>
+      <button type="button" class="icon-btn" data-close="addChapterModal">✕</button>
+    </div>
+    <form id="addChapterForm" class="stack-form">
+      <div class="two-col">
+        <label><span>Chapter Number (optional)</span><input type="number" id="newChapNum" min="1" placeholder="Auto next"></label>
+        <label><span>Chapter Title</span><input type="text" id="newChapTitle" required placeholder="Chapter title"></label>
+      </div>
+      <label><span>Summary (optional)</span><input type="text" id="newChapSummary" placeholder="Auto-generated if blank"></label>
+      <label><span>Content</span><textarea id="newChapContent" rows="8" required placeholder="Write or paste chapter text…"></textarea></label>
+      <p id="addChapErr" class="err"></p>
+      <div class="row end">
+        <button type="button" class="btn-ghost" data-close="addChapterModal">Cancel</button>
+        <button type="submit" class="btn-primary">Save Chapter</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: TRANSFORMER & AI SETTINGS -->
+  <dialog id="settingsModal" class="modal">
+    <div class="modal-head">
+      <h3>Transformer &amp; Search Settings</h3>
+      <button type="button" class="icon-btn" data-close="settingsModal">✕</button>
+    </div>
+    <form id="settingsForm" class="stack-form">
+      <label><span>AI Chatbot Model Provider</span>
+        <select id="providerSelect">
+          <option value="auto">Auto (Local Ollama Transformer → API → Built-in)</option>
+          <option value="ollama">Local Ollama Transformer</option>
+          <option value="gemini">Google Gemini</option>
+          <option value="openai">OpenAI-Compatible</option>
+          <option value="extractive">Built-in Offline Search Reply</option>
+        </select>
+      </label>
+      <div class="two-col">
+        <label><span>Ollama URL</span><input type="text" id="ollamaUrlInput" value="http://localhost:11434"></label>
+        <label><span>Ollama Transformer Model</span>
+          <select id="ollamaModelSelect"><option value="">Auto-pick installed model</option></select>
+        </label>
+      </div>
+      <div class="two-col">
+        <label><span>Gemini API Key (session only)</span><input type="password" id="geminiKeyInput" placeholder="Optional AIza..."></label>
+        <label><span>OpenAI API Key (session only)</span><input type="password" id="openaiKeyInput" placeholder="Optional sk-..."></label>
+      </div>
+      <label><span>Passages Retrieved per Turn: <strong id="topKVal">6</strong></span>
+        <input type="range" id="topKSlider" min="3" max="10" step="1" value="6">
+      </label>
+      <p id="providerStatusLine" class="muted small"></p>
+      <div class="row end">
+        <button type="button" id="refreshModelsBtn" class="btn-ghost">Refresh Ollama</button>
+        <button type="submit" class="btn-primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: ACCOUNT -->
+  <dialog id="accountModal" class="modal">
+    <div class="modal-head">
+      <h3>Account</h3>
+      <button type="button" class="icon-btn" data-close="accountModal">✕</button>
+    </div>
+    <div id="accountSignedInView" class="stack-form">
+      <p>Signed in as <strong id="accountWhoLabel"></strong></p>
+      <p class="muted small" id="accountRoleNote"></p>
+      <div class="row end">
+        <button type="button" id="switchAccountBtn" class="btn-ghost">Sign out / Switch Account</button>
+        <button type="button" class="btn-primary" data-close="accountModal">Done</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

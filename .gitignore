@@ -1,0 +1,39 @@
+# Secrets & API keys (never commit)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*secret*
+*credentials*
+secrets/
+
+# Local SQLite database, user accounts/chats, vector caches & downloaded Gutenberg books
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.pkl
+
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+
+# Report build intermediates
+report/pages/
+report/report.html
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

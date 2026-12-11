@@ -1,0 +1,397 @@
+"""Comprehensive test suite for The Fog Library backend & Hybrid-RAG engine."""
+
+from __future__ import annotations
+
+import os
+import sys
+from pathlib import Path
+
+# Keep tests fast & offline-deterministic without downloading large ONNX weights during pytest
+os.environ.setdefault("FOG_DISABLE_FASTEMBED", "1")
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import pytest
+from fastapi.testclient import TestClient
+
+from backend.app import config, db
+from backend.app.rag.embeddings import embedding_engine
+
+
+@pytest.fixture()
+def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    test_db = tmp_path / "test_fog_library.db"
+    new_settings = config.Settings(db_path=test_db, disable_fastembed=True)
+    monkeypatch.setattr(config, "settings", new_settings)
+    monkeypatch.setattr(db, "settings", new_settings)
+    # Reset embedding engine singleton state cleanly per test module/fixture
+    embedding_engine._backend_kind = None
+    embedding_engine._model_name = "uninitialized"
+    embedding_engine.invalidate_cache()
+
+    from backend.app.main import app
+
+    with TestClient(app) as c:
+        yield c
+
+
+def _auth_headers(client: TestClient) -> dict[str, str]:
+    resp = client.post("/api/auth/guest")
+    assert resp.status_code == 200
+    token = resp.json()["token"]
+    return {"X-Session-Token": token}
+
+
+def test_seed_and_health(client: TestClient):
+    r = client.get("/api/health")
+    assert r.status_code == 200
+    data = r.json()
+    assert data["status"] == "ok"
+    assert data["books"] == 12
+    assert data["chapters"] == 67
+    assert data["chunks"] >= 67
+
+    books_res = client.get("/api/books")
+    assert books_res.status_code == 200
+    titles = [b["title"] for b in books_res.json()["books"]]
+    assert any("Lord of the Mysteries" in t for t in titles)
+    assert any("Sherlock Holmes" in t for t in titles)
+    assert any("Transformers" in t for t in titles)
+    assert any("Quantitative Thinking" in t for t in titles)
+
+
+def test_spoiler_shield_blocks_and_unlocks(client: TestClient):
+    headers = _auth_headers(client)
+
+    # By default for new users, LotM bookmark is at Chapter 2
+    res_locked = client.get(
+        "/api/search",
+        params={"q": "Ince Zangwill Megose sacrifice", "book_id": "book_lotm_v1", "mode": "hybrid"},
+        headers=headers,
+    )
+    assert res_locked.status_code == 200
+    body_locked = res_locked.json()
+    assert body_locked["trace"]["held_back_chunks"] > 0
+    for hit in body_locked["hits"]:
+        assert hit["chapter_number"] <= 2
+
+    # Lexical mode should strictly return 0 hits for Ch. 7 entities when at Ch. 2
+    res_lex = client.get(
+        "/api/search",
+        params={"q": "Ince Zangwill", "book_id": "book_lotm_v1", "mode": "lexical"},
+        headers=headers,
+    )
+    assert res_lex.status_code == 200
+    assert len(res_lex.json()["hits"]) == 0
+
+    # Advance bookmark to Chapter 7
+    prog = client.put(
+        "/api/books/book_lotm_v1/progress",
+        json={"current_chapter": 7, "spoiler_shield_enabled": True},
+        headers=headers,
+    )
+    assert prog.status_code == 200
+    assert prog.json()["current_chapter"] == 7
+
+    # Now Ince Zangwill is retrievable from Chapter 7
+    res_unlocked = client.get(
+        "/api/search",
+        params={"q": "Ince Zangwill", "book_id": "book_lotm_v1", "mode": "hybrid"},
+        headers=headers,
+    )
+    assert res_unlocked.status_code == 200
+    body_unlocked = res_unlocked.json()
+    assert body_unlocked["trace"]["held_back_chunks"] == 0
+    assert any(h["chapter_number"] == 7 and "Ince Zangwill" in h["content"] for h in body_unlocked["hits"])
+
+
+def test_book_chapter_and_global_scoping(client: TestClient):
+    headers = _auth_headers(client)
+
+    # Global search across all books
+    global_res = client.get("/api/search", params={"q": "Reciprocal Rank Fusion BM25"}, headers=headers)
+    assert global_res.status_code == 200
+    assert any(h["book_id"] == "book_rag_systems" for h in global_res.json()["hits"])
+
+    # Book-level scoping
+    frank_res = client.get(
+        "/api/search",
+        params={"q": "De Lacey Creature", "book_id": "book_frankenstein"},
+        headers=headers,
+    )
+    assert frank_res.status_code == 200
+    hits = frank_res.json()["hits"]
+    assert len(hits) > 0
+    assert all(h["book_id"] == "book_frankenstein" for h in hits)
+
+    # Chapter-level scoping (Ch. 3 of Art of War)
+    ch3_res = client.get(
+        "/api/search",
+        params={
+            "q": "without fighting",
+            "book_id": "book_art_of_war",
+            "chapter_id": "book_art_of_war_ch3",
+        },
+        headers=headers,
+    )
+    assert ch3_res.status_code == 200
+    ch3_hits = ch3_res.json()["hits"]
+    assert len(ch3_hits) > 0
+    assert all(h["chapter_id"] == "book_art_of_war_ch3" for h in ch3_hits)
+
+
+def test_retrieval_modes_punctuation_and_khmer(client: TestClient):
+    headers = _auth_headers(client)
+    for mode in ("hybrid", "semantic", "lexical"):
+        r = client.get(
+            "/api/search",
+            params={"q": "Who's the 'Fool'? (seq 9) -- test* AND NOT", "book_id": "book_lotm_v1", "mode": mode},
+            headers=headers,
+        )
+        assert r.status_code == 200
+
+    # Khmer query should never fail FTS5 or vector scoring
+    khmer_res = client.get(
+        "/api/search",
+        params={"q": "តើ The Fool ជានរណា?", "book_id": "book_lotm_v1", "mode": "hybrid"},
+        headers=headers,
+    )
+    assert khmer_res.status_code == 200
+    assert "trace" in khmer_res.json()
+
+
+def test_upload_book_and_chapter_lifecycle(client: TestClient):
+    headers = _auth_headers(client)
+    sample_md = (
+        "# Chapter 1: Dawn Over Phnom Penh\n"
+        "The Tonle Sap river gleams at sunrise while data science students prepare neural retrieval notes.\n\n"
+        "# Chapter 2: Quantum Indexes\n"
+        "A mysterious brass compass indexes every forgotten manuscript into vector embeddings.\n"
+    ).encode("utf-8")
+
+    up = client.post(
+        "/api/books/upload",
+        files={"file": ("camtech_notes.md", sample_md, "text/markdown")},
+        data={"title": "CamTech Chronicles", "author": "Vuth", "genre": "Notes"},
+        headers=headers,
+    )
+    assert up.status_code == 201
+    up_data = up.json()
+    book_id = up_data["book_id"]
+    assert up_data["chapters_created"] == 2
+    assert up_data["chunks_indexed"] >= 2
+
+    # Immediately searchable
+    search_res = client.get(
+        "/api/search",
+        params={"q": "brass compass vector embeddings", "book_id": book_id},
+        headers=headers,
+    )
+    assert search_res.status_code == 200
+    assert any("brass compass" in h["content"] for h in search_res.json()["hits"])
+
+    # Add a 3rd chapter manually
+    add_ch = client.post(
+        f"/api/books/{book_id}/chapters",
+        json={
+            "title": "The Hidden Library",
+            "content": "Behind the third bookshelf lies a secret archive powered by SQLite FTS5.",
+        },
+        headers=headers,
+    )
+    assert add_ch.status_code == 201
+    ch3_id = add_ch.json()["chapter_id"]
+    assert add_ch.json()["chapter_number"] == 3
+
+    # Search the newly added chapter
+    s3 = client.get(
+        "/api/search",
+        params={"q": "secret archive SQLite FTS5", "book_id": book_id, "chapter_id": ch3_id},
+        headers=headers,
+    )
+    assert s3.status_code == 200
+    assert len(s3.json()["hits"]) == 1
+
+    # Delete chapter & book cleanly
+    del_ch = client.delete(f"/api/books/{book_id}/chapters/{ch3_id}", headers=headers)
+    assert del_ch.status_code == 200
+    del_bk = client.delete(f"/api/books/{book_id}", headers=headers)
+    assert del_bk.status_code == 200
+
+
+def test_auth_and_persistence(client: TestClient):
+    reg = client.post(
+        "/api/auth/register",
+        json={"name": "Vuth", "email": "vuth@example.com", "password": "secret123"},
+    )
+    assert reg.status_code == 200
+    token = reg.json()["token"]
+    headers = {"X-Session-Token": token}
+
+    # Update LotM bookmark to Ch. 5
+    put = client.put(
+        "/api/books/book_lotm_v1/progress",
+        json={"current_chapter": 5, "spoiler_shield_enabled": True},
+        headers=headers,
+    )
+    assert put.status_code == 200
+
+    # Login fresh and confirm bookmark persisted
+    login = client.post(
+        "/api/auth/login",
+        json={"email": "vuth@example.com", "password": "secret123"},
+    )
+    assert login.status_code == 200
+    login_headers = {"X-Session-Token": login.json()["token"]}
+    book_detail = client.get("/api/books/book_lotm_v1", headers=login_headers)
+    assert book_detail.status_code == 200
+    assert book_detail.json()["book"]["current_chapter"] == 5
+
+
+def test_rag_ask_and_sse_stream(client: TestClient):
+    headers = _auth_headers(client)
+
+    # Non-streaming extractive Q&A
+    ask_res = client.post(
+        "/api/rag/ask",
+        json={
+            "query": "Who is The Fool?",
+            "book_id": "book_lotm_v1",
+            "language": "English",
+            "mode": "hybrid",
+            "provider": "extractive",
+        },
+        headers=headers,
+    )
+    assert ask_res.status_code == 200
+    data = ask_res.json()
+    assert "[C1]" in data["answer"] or "[C2]" in data["answer"]
+    assert data["provider"] == "extractive"
+    assert len(data["hits"]) >= 1
+
+    # Streaming SSE Q&A
+    with client.stream(
+        "POST",
+        "/api/rag/ask/stream",
+        json={
+            "query": "What are the five constant factors?",
+            "book_id": "book_art_of_war",
+            "language": "English",
+            "mode": "hybrid",
+            "provider": "extractive",
+        },
+        headers=headers,
+    ) as stream_resp:
+        assert stream_resp.status_code == 200
+        raw_sse = "".join(stream_resp.iter_text())
+        assert "event: trace" in raw_sse
+        assert "event: meta" in raw_sse
+        assert "event: token" in raw_sse
+        assert "event: done" in raw_sse
+
+    # History endpoint recorded the questions
+    hist = client.get("/api/history", headers=headers)
+    assert hist.status_code == 200
+    assert len(hist.json()["history"]) >= 2
+
+
+def test_reading_recent_tracking(client: TestClient):
+    headers = _auth_headers(client)
+
+    # Open Chapter 3 of Sherlock Holmes
+    ch_res = client.get(
+        "/api/books/book_sherlock/chapters/book_sherlock_ch3",
+        headers=headers,
+    )
+    assert ch_res.status_code == 200
+    assert ch_res.json()["chapter"]["title"] == "A Case of Identity"
+
+    recent = client.get("/api/reading/recent", headers=headers)
+    assert recent.status_code == 200
+    items = recent.json()["recent"]
+    assert len(items) == 12
+    assert items[0]["book_id"] == "book_sherlock"
+    assert items[0]["last_chapter_id"] == "book_sherlock_ch3"
+    assert items[0]["last_chapter_number"] == 3
+
+
+def test_multi_turn_chat_and_persistence(client: TestClient):
+    headers = _auth_headers(client)
+
+    conv_res = client.post(
+        "/api/chat/conversations",
+        json={"title": "New chat"},
+        headers=headers,
+    )
+    assert conv_res.status_code == 201
+    conv_id = conv_res.json()["conversation"]["id"]
+
+    # Turn 1: Conversational discovery
+    with client.stream(
+        "POST",
+        f"/api/chat/conversations/{conv_id}/messages/stream",
+        json={"message": "Hi! What books do you recommend I read?", "provider": "extractive"},
+        headers=headers,
+    ) as resp1:
+        assert resp1.status_code == 200
+        sse1 = "".join(resp1.iter_text())
+        assert "event: trace" in sse1
+        assert "event: meta" in sse1
+        assert "chat_discovery" in sse1
+        assert "event: done" in sse1
+
+    # Turn 2: Spoiler-safe RAG query on LotM while at default Ch. 2
+    with client.stream(
+        "POST",
+        f"/api/chat/conversations/{conv_id}/messages/stream",
+        json={
+            "message": "What happens to Ince Zangwill?",
+            "book_id": "book_lotm_v1",
+            "provider": "extractive",
+        },
+        headers=headers,
+    ) as resp2:
+        assert resp2.status_code == 200
+        sse2 = "".join(resp2.iter_text())
+        assert "event: done" in sse2
+        assert "Ch. 7" not in sse2
+
+    # Conversation persisted both user and assistant messages (4 total)
+    detail = client.get(f"/api/chat/conversations/{conv_id}", headers=headers)
+    assert detail.status_code == 200
+    msgs = detail.json()["messages"]
+    assert len(msgs) == 4
+    assert msgs[0]["role"] == "user"
+    assert msgs[1]["role"] == "assistant"
+    assert msgs[1]["intent"] == "chat_discovery"
+
+    # Delete conversation
+    del_res = client.delete(f"/api/chat/conversations/{conv_id}", headers=headers)
+    assert del_res.status_code == 200
+
+
+def test_legacy_db_migration(tmp_path: Path):
+    import sqlite3
+    from backend.app import seed
+
+    legacy_db = tmp_path / "legacy.db"
+    conn = sqlite3.connect(str(legacy_db))
+    conn.executescript(
+        """
+        CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT UNIQUE, password_hash TEXT NOT NULL, salt TEXT NOT NULL, is_guest INTEGER DEFAULT 0, created_at TEXT NOT NULL);
+        CREATE TABLE books (id TEXT PRIMARY KEY, slug TEXT UNIQUE NOT NULL, title TEXT NOT NULL, author TEXT NOT NULL, subtitle TEXT DEFAULT '', genre TEXT DEFAULT '', cover_accent TEXT DEFAULT '#000', description TEXT DEFAULT '', is_seed INTEGER DEFAULT 0, has_pathway INTEGER DEFAULT 0, pathway_json TEXT DEFAULT '[]', suggested_questions_json TEXT DEFAULT '[]', default_bookmark INTEGER, created_at TEXT NOT NULL);
+        CREATE TABLE reading_progress (user_id TEXT NOT NULL, book_id TEXT NOT NULL, current_chapter INTEGER NOT NULL, spoiler_shield_enabled INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL, PRIMARY KEY(user_id, book_id));
+        """
+    )
+    conn.close()
+
+    db.init_db(legacy_db)
+    with db.db_session(legacy_db) as migrated:
+        cols = {r["name"] for r in migrated.execute("PRAGMA table_info(reading_progress)").fetchall()}
+        assert "last_chapter_id" in cols
+        assert "last_read_at" in cols
+        seed.seed_database(migrated)
+        count = migrated.execute("SELECT COUNT(*) FROM books").fetchone()[0]
+        assert count == 12

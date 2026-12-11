@@ -1,0 +1,584 @@
+/** Safe DOM rendering helpers for The Fog Library. */
+
+import { state } from "./state.js";
+
+export const $ = (id) => document.getElementById(id);
+
+export function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function appendInlineFormatted(parent, text, hits, onJumpHit) {
+  // Tokenize citations [C1], bold **text**, and inline `code` safely via DOM nodes
+  const pattern = /(\[C\d+\]|\*\*[^*]+\*\*|`[^`]+`)/g;
+  let lastIdx = 0;
+  let match;
+  while ((match = pattern.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      parent.append(document.createTextNode(text.slice(lastIdx, match.index)));
+    }
+    const token = match[0];
+    if (token.startsWith("[C") && token.endsWith("]")) {
+      const code = token.slice(1, -1);
+      const hit = (hits || []).find((h) => h.citation === code);
+      if (hit) {
+        const btn = el("button", "cite-btn", `${hit.citation} · Ch.${hit.chapter_number}`);
+        btn.type = "button";
+        btn.title = `${hit.book_title} — ${hit.chapter_title}`;
+        btn.onclick = () => onJumpHit(hit);
+        parent.append(btn);
+      } else {
+        parent.append(document.createTextNode(token));
+      }
+    } else if (token.startsWith("**") && token.endsWith("**")) {
+      parent.append(el("strong", null, token.slice(2, -2)));
+    } else if (token.startsWith("`") && token.endsWith("`")) {
+      parent.append(el("code", null, token.slice(1, -1)));
+    }
+    lastIdx = pattern.lastIndex;
+  }
+  if (lastIdx < text.length) {
+    parent.append(document.createTextNode(text.slice(lastIdx)));
+  }
+}
+
+function renderRichProse(container, rawText, hits, onJumpHit) {
+  container.replaceChildren();
+  const blocks = (rawText || "").split(/\n\s*\n/);
+  for (const block of blocks) {
+    const trimmed = block.trim();
+    if (!trimmed) continue;
+    const lines = trimmed.split(/\n/);
+    const isList = lines.every((l) => /^[-*•]\s+/.test(l.trim()));
+    if (isList) {
+      const ul = el("ul");
+      for (const l of lines) {
+        const li = el("li");
+        appendInlineFormatted(li, l.trim().replace(/^[-*•]\s+/, ""), hits, onJumpHit);
+        ul.append(li);
+      }
+      container.append(ul);
+    } else {
+      const p = el("p");
+      lines.forEach((line, idx) => {
+        if (idx > 0) p.append(document.createElement("br"));
+        appendInlineFormatted(p, line, hits, onJumpHit);
+      });
+      container.append(p);
+    }
+  }
+}
+
+const COVER_PALETTE = ["#7c2d3a", "#1f4e79", "#2f5d50", "#6b4c9a", "#8a5a19", "#24515e", "#5b2a6e", "#3d4f2a", "#7a3b1d", "#2c3e66"];
+
+function hashStr(str) {
+  let h = 0;
+  for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) | 0;
+  return Math.abs(h);
+}
+
+/** Book cover: real image when available, otherwise a typeset fallback cover. */
+export function bookCover(book) {
+  const wrap = el("div", "book-cover");
+  const accent = book.cover_accent && book.cover_accent !== "#8c1f33" ? book.cover_accent : COVER_PALETTE[hashStr(book.title || "") % COVER_PALETTE.length];
+  wrap.style.setProperty("--cover-accent", accent);
+  const fallback = () => {
+    wrap.classList.add("fallback");
+    wrap.replaceChildren(el("span", "fc-rule"), el("span", "fc-title", book.title), el("span", "fc-author", book.author || ""));
+  };
+  if (book.cover_url) {
+    const img = el("img");
+    img.loading = "lazy";
+    img.alt = `${book.title} cover`;
+    img.src = book.cover_url;
+    img.onerror = fallback;
+    wrap.append(img);
+  } else {
+    fallback();
+  }
+  return wrap;
+}
+
+let starterCache = null;
+function pickStarterQuestions() {
+  const scoped = state.scopedBookDetail?.book?.suggested_questions;
+  if (scoped?.length) return scoped.slice(0, 2);
+  if (starterCache && starterCache.n === state.books.length) return starterCache.q;
+  const pool = [];
+  for (const b of state.books) for (const q of b.suggested_questions || []) pool.push(q);
+  pool.push("What books do you recommend for me to read?", "Which books here are about Cambodia?");
+  const picked = [];
+  while (picked.length < 2 && pool.length) {
+    const q = pool.splice(Math.floor(Math.random() * pool.length), 1)[0];
+    if (!picked.includes(q)) picked.push(q);
+  }
+  starterCache = { n: state.books.length, q: picked };
+  return picked;
+}
+
+export function renderHeaderAndAccount() {
+  document.documentElement.setAttribute("data-theme", state.theme);
+  $("langPillText").textContent = state.language === "Khmer" ? "ខ្មែរ" : "EN";
+  $("retrievalModeSelect").value = state.retrievalMode;
+  $("navBooksCount").textContent = String(state.books.length);
+
+  if (state.user) {
+    const name = state.user.name || "Reader";
+    $("accountNameText").textContent = name;
+    $("accountAvatar").textContent = name.slice(0, 1).toUpperCase();
+  }
+
+  const prov = state.providersInfo;
+  const ollamaUp = Boolean(prov?.ollama?.available && prov?.ollama?.models?.length);
+  let activeModel = "Built-in AI";
+  if (state.settings.provider === "ollama" || (state.settings.provider === "auto" && ollamaUp)) {
+    activeModel = state.settings.ollamaModel || prov?.ollama?.models?.[0] || "Ollama Transformer";
+  } else if (state.settings.provider === "gemini" || (state.settings.provider === "auto" && (state.settings.geminiApiKey || prov?.gemini_env_configured))) {
+    activeModel = "Gemini Transformer";
+  } else if (state.settings.provider === "openai" || (state.settings.provider === "auto" && (state.settings.openaiApiKey || prov?.openai_env_configured))) {
+    activeModel = "OpenAI Transformer";
+  }
+  $("modelPillLabel").textContent = activeModel;
+  $("accountSubText").textContent = state.user?.is_guest ? `Guest · ${activeModel}` : activeModel;
+}
+
+export function renderSidebar(handlers) {
+  $("navNewChat").classList.toggle("active", state.view === "chat" && !state.activeConversationId);
+  $("navLibrary").classList.toggle("active", state.view === "library");
+
+  // Recent Chats list
+  const chatsList = $("recentChatsList");
+  chatsList.replaceChildren();
+  if (!state.conversations.length) {
+    chatsList.append(el("p", "muted small", "No chats yet"));
+    return;
+  }
+  for (const conv of state.conversations) {
+    const isActive = state.view === "chat" && state.activeConversationId === conv.id;
+    const row = el("div", `side-row${isActive ? " active" : ""}`);
+
+    const mainBtn = el("button", "side-row-main");
+    mainBtn.type = "button";
+    mainBtn.onclick = () => handlers.onOpenConversation(conv.id);
+    mainBtn.append(el("span", "side-row-title", conv.title));
+
+    const delBtn = el("button", "side-row-action", "×");
+    delBtn.type = "button";
+    delBtn.title = "Delete chat";
+    delBtn.onclick = (e) => {
+      e.stopPropagation();
+      handlers.onDeleteConversation(conv.id);
+    };
+
+    row.append(mainBtn, delBtn);
+    chatsList.append(row);
+  }
+}
+
+export function renderViewVisibility() {
+  $("view-chat").hidden = state.view !== "chat";
+  $("view-library").hidden = state.view !== "library";
+  $("view-reader").hidden = state.view !== "reader";
+}
+
+export function renderComposerControls() {
+  const bookSel = $("scopeBookSelect");
+  const prevBook = state.scopeBookId;
+  bookSel.replaceChildren(el("option", null, "All Books"));
+  bookSel.firstChild.value = "";
+  for (const b of state.books) {
+    const opt = el("option", null, b.title);
+    opt.value = b.id;
+    bookSel.append(opt);
+  }
+  bookSel.value = prevBook || "";
+
+  const chapSel = $("scopeChapterSelect");
+  const spoilerBtn = $("spoilerPillBtn");
+  if (!state.scopeBookId || !state.scopedBookDetail) {
+    chapSel.hidden = true;
+    spoilerBtn.hidden = true;
+  } else {
+    const detail = state.scopedBookDetail;
+    const book = detail.book;
+    chapSel.hidden = false;
+    chapSel.replaceChildren(el("option", null, "All Unlocked Chapters"));
+    chapSel.firstChild.value = "";
+    for (const ch of detail.chapters || []) {
+      const label = ch.unlocked
+        ? `Ch. ${ch.chapter_number}: ${ch.title}`
+        : `🔒 Ch. ${ch.chapter_number}: ${ch.title}`;
+      const opt = el("option", null, label);
+      opt.value = ch.id;
+      opt.disabled = !ch.unlocked;
+      chapSel.append(opt);
+    }
+    chapSel.value = state.scopeChapterId || "";
+
+    spoilerBtn.hidden = false;
+    $("spoilerPillText").textContent = book.spoiler_shield_enabled
+      ? `Bookmark Ch. ${book.current_chapter}/${book.chapter_count}`
+      : "Shield OFF";
+  }
+
+  const sendBtn = $("composerSendBtn");
+  const icon = $("sendIcon");
+  if (state.isStreaming) {
+    sendBtn.title = "Stop generating";
+    icon.innerHTML = '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/>';
+  } else {
+    sendBtn.title = "Send message";
+    icon.innerHTML = '<path d="M12 19V5"/><path d="m5 12 7-7 7 7"/>';
+  }
+}
+
+export function renderChatView(handlers) {
+  const chatView = $("view-chat");
+  const isHero = state.messages.length === 0;
+  chatView.classList.toggle("is-hero", isHero);
+
+  if (isHero) {
+    const starterWrap = $("starterPrompts");
+    starterWrap.replaceChildren();
+    for (const p of pickStarterQuestions()) {
+      const btn = el("button", "prompt-pill", p);
+      btn.type = "button";
+      btn.onclick = () => handlers.onStarterPrompt(p);
+      starterWrap.append(btn);
+    }
+
+    const contWrap = $("continueStrip");
+    contWrap.replaceChildren();
+    const readIds = new Set();
+    const shelf = [];
+    for (const item of state.recentBooks) {
+      if (item.last_read_at && shelf.length < 8) {
+        shelf.push(item);
+        readIds.add(item.book_id);
+      }
+    }
+    $("shelfLabel").textContent = shelf.length ? "Continue reading" : "Featured books";
+    const featured = [...state.books].sort((x, y) => (y.cover_url ? 1 : 0) - (x.cover_url ? 1 : 0));
+    for (const b of featured) {
+      if (shelf.length >= 8) break;
+      if (readIds.has(b.id)) continue;
+      const rec = state.recentBooks.find((r) => r.book_id === b.id);
+      if (rec) shelf.push(rec);
+    }
+    for (const item of shelf) {
+      const book = state.books.find((b) => b.id === item.book_id) || item;
+      const card = el("button", "shelf-card");
+      card.type = "button";
+      card.title = `${item.title} — ${item.last_read_at ? `continue Ch. ${item.last_chapter_number}` : "start reading"}`;
+      card.onclick = () => handlers.onOpenBookLastRead(item);
+      card.append(
+        bookCover(book),
+        el("strong", "shelf-title", item.title),
+        el("span", "shelf-meta", item.last_read_at ? `Ch. ${item.last_chapter_number} of ${item.chapter_count}` : item.author)
+      );
+      contWrap.append(card);
+    }
+    return;
+  }
+
+  const list = $("chatMessages");
+  list.replaceChildren();
+  for (const msg of state.messages) {
+    const row = el("div", `msg-row ${msg.role}`);
+    if (msg.role === "user") {
+      row.append(el("div", "msg-bubble-user", msg.content));
+      list.append(row);
+      continue;
+    }
+
+    const wrap = el("div", "msg-assistant");
+    const meta = el("div", "msg-meta-bar");
+    meta.append(el("strong", null, "Fog Librarian"));
+    if (msg.provider) meta.append(el("span", "msg-meta-badge", msg.provider));
+    if (msg.latency_ms) meta.append(el("span", null, `${Math.round(msg.latency_ms)} ms`));
+    wrap.append(meta);
+
+    const prose = el("div", "msg-prose");
+    if (!msg.content && state.isStreaming) {
+      prose.append(el("p", "muted", "Thinking…"));
+    } else {
+      renderRichProse(prose, msg.content, msg.hits, handlers.onJumpHit);
+    }
+    wrap.append(prose);
+
+    if (msg.hits && msg.hits.length > 0) {
+      const det = el("details", "sources-details");
+      const heldBack = msg.trace?.held_back_chunks || 0;
+      const summaryLabel = heldBack > 0
+        ? `Sources (${msg.hits.length} passages cited · ${heldBack} later passages hidden by bookmark)`
+        : `Sources (${msg.hits.length} passages cited)`;
+      det.append(el("summary", null, summaryLabel));
+
+      const sList = el("div", "sources-list");
+      for (const h of msg.hits) {
+        const card = el("div", "source-card");
+        const top = el("div", "row between");
+        top.append(
+          el("strong", "small", `[${h.citation}] ${h.book_title} — Ch. ${h.chapter_number}: ${h.chapter_title}`),
+          el("span", "muted small", `Score ${h.rrf_score}`)
+        );
+        const ex = el("p", "muted small", h.excerpt);
+        const jumpBtn = el("button", "btn-ghost sm", `Read Ch. ${h.chapter_number} →`);
+        jumpBtn.type = "button";
+        jumpBtn.onclick = () => handlers.onJumpHit(h);
+        card.append(top, ex, jumpBtn);
+        sList.append(card);
+      }
+      det.append(sList);
+      wrap.append(det);
+    }
+
+    row.append(wrap);
+    list.append(row);
+  }
+  list.scrollTop = list.scrollHeight;
+}
+
+export function renderLibraryView(handlers) {
+  const genres = ["ALL", ...new Set(state.books.map((b) => b.genre))];
+  const chips = $("genreChips");
+  chips.replaceChildren();
+  for (const g of genres) {
+    const count = g === "ALL" ? state.books.length : state.books.filter((b) => b.genre === g).length;
+    const b = el("button", `genre-chip${state.libraryGenre === g ? " active" : ""}`, `${g === "ALL" ? "All" : g} · ${count}`);
+    b.type = "button";
+    b.onclick = () => handlers.onFilterGenre(g);
+    chips.append(b);
+  }
+
+  const progressOf = (bookId) => {
+    const r = state.recentBooks.find((x) => x.book_id === bookId);
+    if (!r || !r.last_read_at || !r.chapter_count) return null;
+    return { pct: Math.round((r.last_chapter_number / r.chapter_count) * 100), chap: r.last_chapter_number, rec: r };
+  };
+
+  const q = state.librarySearch.trim().toLowerCase();
+  let filtered = state.books.filter((b) => {
+    if (state.libraryGenre !== "ALL" && b.genre !== state.libraryGenre) return false;
+    if (!q) return true;
+    return `${b.title} ${b.author} ${b.genre}`.toLowerCase().includes(q);
+  });
+  const sort = state.librarySort || "default";
+  if (sort === "title") filtered = [...filtered].sort((a, b) => a.title.localeCompare(b.title));
+  if (sort === "author") filtered = [...filtered].sort((a, b) => a.author.localeCompare(b.author));
+  if (sort === "progress") filtered = filtered.filter((b) => progressOf(b.id));
+
+  $("libraryCountLine").textContent = `${state.books.length} books · ${filtered.length} shown`;
+  const grid = $("libraryGrid");
+  grid.replaceChildren();
+  if (!filtered.length) {
+    grid.append(el("p", "muted", "No books match that filter."));
+    return;
+  }
+
+  for (const b of filtered) {
+    const prog = progressOf(b.id);
+    const card = el("article", "lib-card");
+    const coverBtn = el("button", "lib-cover-btn");
+    coverBtn.type = "button";
+    coverBtn.title = prog ? `Continue Ch. ${prog.chap}` : "Start reading";
+    coverBtn.onclick = () => (prog ? handlers.onOpenBookLastRead(prog.rec) : handlers.onOpenBook(b.id));
+    coverBtn.append(bookCover(b));
+    if (prog) {
+      const track = el("div", "cover-progress");
+      const fill = el("i");
+      fill.style.width = `${Math.max(4, prog.pct)}%`;
+      track.append(fill);
+      coverBtn.append(track);
+    }
+    const hover = el("div", "lib-cover-hover");
+    hover.append(el("span", "lib-hover-cta", prog ? `Continue · Ch. ${prog.chap}` : "Read"));
+    coverBtn.append(hover);
+
+    const meta = el("div", "lib-meta");
+    meta.append(
+      el("h3", "lib-title", b.title),
+      el("div", "lib-author", b.author),
+      el("div", "lib-sub", `${b.genre} · ${b.chapter_count} ch${b.word_count ? ` · ${Math.max(1, Math.round(b.word_count / 1000))}k words` : ""}`)
+    );
+
+    const actions = el("div", "lib-actions");
+    const askBtn = el("button", "mini-btn", "Ask AI");
+    askBtn.type = "button";
+    askBtn.onclick = () => handlers.onScopeBookAndChat(b.id);
+    const bmBtn = el("button", "mini-btn", "Bookmark");
+    bmBtn.type = "button";
+    bmBtn.onclick = () => handlers.onOpenBookmarkModal(b.id);
+    actions.append(askBtn, bmBtn);
+    if (!b.is_seed && !String(b.id).startsWith("book_pg")) {
+      const delBtn = el("button", "mini-btn danger", "Delete");
+      delBtn.type = "button";
+      delBtn.onclick = () => handlers.onDeleteBook(b.id, b.title);
+      actions.append(delBtn);
+    }
+    meta.append(actions);
+    card.append(coverBtn, meta);
+    grid.append(card);
+  }
+}
+
+export function renderReaderView(handlers) {
+  const ch = state.readerChapterData;
+  const detail = state.readerBookDetail;
+  const wrap = $("readerContentWrap");
+  const chapSel = $("readerChapterSelect");
+  const bmBtn = $("readerBookmarkBtn");
+
+  if (!ch || !detail) {
+    chapSel.replaceChildren();
+    bmBtn.hidden = true;
+    wrap.replaceChildren(el("p", "muted", "Choose any book from Books Read or Library to start reading."));
+    return;
+  }
+
+  chapSel.replaceChildren();
+  for (const item of detail.chapters || []) {
+    const label = item.unlocked
+      ? `Ch. ${item.chapter_number}: ${item.title}`
+      : `🔒 Ch. ${item.chapter_number}: ${item.title}`;
+    const opt = el("option", null, label);
+    opt.value = item.id;
+    chapSel.append(opt);
+  }
+  chapSel.value = ch.id;
+
+  if (ch.chapter_number > ch.current_bookmark) {
+    bmBtn.hidden = false;
+    bmBtn.textContent = `Set Bookmark to Ch. ${ch.chapter_number}`;
+    bmBtn.onclick = () => handlers.onSetBookmark(ch.book_id, ch.chapter_number);
+  } else {
+    bmBtn.hidden = true;
+  }
+
+  const art = el("article", "reader-article");
+  art.style.setProperty("--reader-size", `${state.readerFontSize}px`);
+  art.append(
+    el("div", "muted small", `${ch.book_title} · by ${ch.book_author} · Chapter ${ch.chapter_number} (${ch.word_count} words)`),
+    el("h1", null, ch.title)
+  );
+
+  if (ch.locked && !ch.peeking) {
+    const box = el("div", "spoiler-box");
+    box.append(
+      el("h3", null, "Chapter Locked by Spoiler Shield"),
+      el("p", "muted", `Your bookmark is currently on Chapter ${ch.current_bookmark}. Advance your bookmark or peek once to read Chapter ${ch.chapter_number}.`)
+    );
+    const btns = el("div", "row");
+    const adv = el("button", "btn-primary", `Unlock & Move Bookmark to Ch. ${ch.chapter_number}`);
+    adv.type = "button";
+    adv.onclick = () => handlers.onSetBookmark(ch.book_id, ch.chapter_number);
+    const peek = el("button", "btn-ghost", "Peek Once");
+    peek.type = "button";
+    peek.onclick = () => handlers.onOpenChapter(ch.book_id, ch.id, true);
+    btns.append(adv, peek);
+    box.append(btns);
+    art.append(box);
+    wrap.replaceChildren(art);
+    return;
+  }
+
+  if (ch.summary) {
+    art.append(el("div", "reader-summary-box", ch.summary));
+  }
+
+  const prose = el("div", "reader-prose");
+  const raw = ch.content || "";
+  const hl = state.highlightSpan && state.highlightSpan.chapterId === ch.id ? state.highlightSpan : null;
+  let markNode = null;
+
+  if (hl && hl.end > hl.start && hl.start >= 0 && hl.end <= raw.length) {
+    const appendParas = (txt) => {
+      for (const p of txt.split(/\n\s*\n/)) {
+        if (p.trim()) prose.append(el("p", null, p.trim()));
+      }
+    };
+    appendParas(raw.slice(0, hl.start));
+    const p = el("p");
+    markNode = el("mark", "cite-highlight", raw.slice(hl.start, hl.end));
+    p.append(markNode);
+    prose.append(p);
+    appendParas(raw.slice(hl.end));
+  } else {
+    for (const p of raw.split(/\n\s*\n/)) {
+      if (p.trim()) prose.append(el("p", null, p.trim()));
+    }
+  }
+  art.append(prose);
+
+  const foot = el("div", "reader-nav-foot");
+  const prevBtn = el("button", "btn-ghost", ch.prev_chapter ? `← Ch. ${ch.prev_chapter.chapter_number}: ${ch.prev_chapter.title}` : "← Start of Book");
+  prevBtn.type = "button";
+  prevBtn.disabled = !ch.prev_chapter;
+  if (ch.prev_chapter) prevBtn.onclick = () => handlers.onOpenChapter(ch.book_id, ch.prev_chapter.id);
+
+  const nextBtn = el("button", "btn-primary", ch.next_chapter ? `Ch. ${ch.next_chapter.chapter_number}: ${ch.next_chapter.title} →` : "End of Book");
+  nextBtn.type = "button";
+  nextBtn.disabled = !ch.next_chapter;
+  if (ch.next_chapter) {
+    nextBtn.onclick = () => handlers.onOpenChapter(ch.book_id, ch.next_chapter.id);
+  }
+
+  foot.append(prevBtn, nextBtn);
+  art.append(foot);
+  wrap.replaceChildren(art);
+
+  if (markNode) {
+    requestAnimationFrame(() => markNode.scrollIntoView({ behavior: "smooth", block: "center" }));
+  } else {
+    wrap.scrollTop = 0;
+  }
+}
+
+export function renderQuickSearchModal(data, handlers) {
+  const container = $("quickSearchResults");
+  container.replaceChildren();
+  const hasBooks = data.matching_books?.length > 0;
+  const hasChaps = data.matching_chapters?.length > 0;
+  const hasHits = data.hits?.length > 0;
+
+  if (!hasBooks && !hasChaps && !hasHits) {
+    container.append(el("p", "muted", "No unlocked books, chapters, or passages match that query."));
+    return;
+  }
+
+  if (hasBooks) {
+    container.append(el("div", "side-section-label", "Books"));
+    for (const b of data.matching_books) {
+      const btn = el("button", "quick-hit-btn");
+      btn.type = "button";
+      btn.onclick = () => handlers.onQuickOpenBook(b.id);
+      btn.append(el("span", null, `${b.title} — ${b.author}`), el("span", "chap-tag", `${b.chapter_count} ch`));
+      container.append(btn);
+    }
+  }
+
+  if (hasChaps) {
+    container.append(el("div", "side-section-label", "Chapters"));
+    for (const ch of data.matching_chapters) {
+      const btn = el("button", "quick-hit-btn");
+      btn.type = "button";
+      btn.onclick = () => handlers.onQuickOpenChapter(ch.book_id, ch.id);
+      btn.append(el("span", null, `${ch.book_title} · Ch. ${ch.chapter_number}: ${ch.title}`), el("span", "chap-tag", "Read →"));
+      container.append(btn);
+    }
+  }
+
+  if (hasHits) {
+    container.append(el("div", "side-section-label", "Passages"));
+    for (const h of data.hits) {
+      const btn = el("button", "quick-hit-btn");
+      btn.type = "button";
+      btn.onclick = () => handlers.onQuickOpenHit(h);
+      btn.append(el("span", "small", `${h.book_title} (Ch. ${h.chapter_number}): ${h.excerpt}`), el("span", "chap-tag", "Jump →"));
+      container.append(btn);
+    }
+  }
+}
