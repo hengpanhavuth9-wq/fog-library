@@ -12,6 +12,36 @@ from ..config import settings
 from .retriever import extract_query_tokens
 
 
+EMBEDDING_MODEL_MARKERS = (
+    "embed",
+    "bge-",
+    "e5-",
+    "gte-",
+    "minilm",
+    "paraphrase-",
+)
+
+
+def _is_embedding_model(name: str) -> bool:
+    """Return True if an Ollama model tag is an embedding-only model (cannot chat)."""
+    nl = (name or "").strip().lower()
+    if not nl:
+        return False
+    return any(marker in nl for marker in EMBEDDING_MODEL_MARKERS)
+
+
+def _pick_ollama_model(models: list[str], requested: str | None = None) -> str | None:
+    chat_models = [m for m in models if not _is_embedding_model(m)]
+    if requested and requested in chat_models and not _is_embedding_model(requested):
+        return requested
+    if settings.ollama_model and settings.ollama_model in chat_models and not _is_embedding_model(settings.ollama_model):
+        return settings.ollama_model
+    for preferred in ("llama3:latest", "mistral:latest", "llama3.1:latest", "gemma4:latest", "gemma3:latest", "qwen2.5:latest"):
+        if preferred in chat_models:
+            return preferred
+    return chat_models[0] if chat_models else None
+
+
 async def detect_ollama(base_url: str | None = None) -> dict:
     url = (base_url or settings.ollama_base_url).rstrip("/")
     probe_url = url.replace("://localhost:", "://127.0.0.1:")
@@ -20,22 +50,25 @@ async def detect_ollama(base_url: str | None = None) -> dict:
             resp = await client.get(f"{probe_url}/api/tags")
             if resp.status_code == 200:
                 data = resp.json()
-                models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
-                return {"available": True, "base_url": url, "models": models}
+                all_models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+                chat_models = [m for m in all_models if not _is_embedding_model(m)]
+                embedding_models = [m for m in all_models if _is_embedding_model(m)]
+                return {
+                    "available": True,
+                    "base_url": url,
+                    "models": chat_models,
+                    "default_model": _pick_ollama_model(chat_models),
+                    "embedding_models": embedding_models,
+                }
     except Exception:
         pass
-    return {"available": False, "base_url": url, "models": []}
-
-
-def _pick_ollama_model(models: list[str], requested: str | None = None) -> str | None:
-    if requested and requested in models:
-        return requested
-    if settings.ollama_model and settings.ollama_model in models:
-        return settings.ollama_model
-    for preferred in ("llama3:latest", "mistral:latest", "llama3.1:latest", "qwen2.5:latest"):
-        if preferred in models:
-            return preferred
-    return models[0] if models else (requested or None)
+    return {
+        "available": False,
+        "base_url": url,
+        "models": [],
+        "default_model": None,
+        "embedding_models": [],
+    }
 
 
 def build_rag_prompt(
@@ -130,7 +163,7 @@ def synthesize_extractive_answer(
             f"“{hits[0]['chapter_title']}” [{hits[0]['citation']}]."
         )
 
-    # Extract top sentences across top hits, cleaning Gutenberg footnote noise
+    # Extract complete sentences across top hits, cleaning Gutenberg footnote noise & broken chunk fragments
     scored_sentences: list[tuple[float, str, str]] = []
     seen_sentences: set[str] = set()
     for rank_idx, h in enumerate(hits[:4]):
@@ -140,16 +173,27 @@ def synthesize_extractive_answer(
             sent = re.sub(r"^\d+\.\s+", "", sent.strip()).strip()
             if len(sent) < 28 or sent in seen_sentences:
                 continue
-            seen_sentences.add(sent)
+            # Drop leading lowercase mid-sentence chunk fragments (e.g. "stratagems, must learn...")
+            alpha_chars = [c for c in sent if c.isalpha()]
+            if s_idx == 0 and alpha_chars and alpha_chars[0].islower():
+                continue
             s_low = sent.lower()
             term_hits = sum(1 for t in tokens if t in s_low)
+            if term_hits == 0 and h["vector_score"] < 0.45:
+                continue
+            seen_sentences.add(sent)
             score = term_hits * 2.5 + (4 - rank_idx) * 0.6 + (0.4 if s_idx == 0 else 0.0)
             scored_sentences.append((score, sent, h["citation"]))
 
     scored_sentences.sort(key=lambda x: x[0], reverse=True)
     chosen = scored_sentences[:3]
     if not chosen:
-        chosen = [(1.0, hits[0]["excerpt"], hits[0]["citation"])]
+        if language == "Khmer":
+            return f"មិនមានកថាខណ្ឌដែលឆ្លើយសំណួរនេះដោយផ្ទាល់នៅក្នុង {scope_label} ទេ។"
+        return (
+            f"I could not find a direct passage answering that cleanly in {scope_label}. "
+            f"Try naming a specific topic or opening the book directly."
+        )
 
     # Order chosen sentences naturally by citation order for smoother reading
     chosen.sort(key=lambda x: int(x[2][1:]))

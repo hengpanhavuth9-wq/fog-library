@@ -761,3 +761,48 @@ def test_ollama_embeddinggemma_backend(tmp_path: Path, monkeypatch: pytest.Monke
         ids = [r[0] for r in conn.execute("SELECT id FROM chunks LIMIT 5").fetchall()]
         scores = engine.score_subset(conn, "young boy raised by wolves", ids)
         assert len(scores) == len(ids)
+
+
+def test_ollama_chat_filter_and_what_about_overview(client: TestClient):
+    from backend.app.rag.chatbot import classify_user_intent
+    from backend.app.rag.generator import _is_embedding_model, _pick_ollama_model, synthesize_extractive_answer
+
+    assert _is_embedding_model("embeddinggemma-2:latest") is True
+    assert _is_embedding_model("nomic-embed-text:latest") is True
+    assert _is_embedding_model("llama3:latest") is False
+    assert _is_embedding_model("mistral:latest") is False
+
+    picked = _pick_ollama_model(
+        ["embeddinggemma-2:latest", "mistral:latest", "llama3-groq-tool-use:latest", "llama3:latest"],
+        requested="embeddinggemma-2:latest",
+    )
+    assert picked == "llama3:latest"
+
+    headers = _auth_headers(client)
+    books = client.get("/api/books", headers=headers).json()["books"]
+    intent, det = classify_user_intent("what about the art of war", books, None)
+    assert intent == "book_overview"
+    assert det == "book_art_of_war"
+
+    # Broken mid-sentence chunk lead-ins starting with lowercase must be skipped
+    sample_hits = [
+        {
+            "citation": "C1",
+            "book_title": "The Art of War",
+            "chapter_number": 3,
+            "chapter_title": "Attack by Stratagem",
+            "vector_score": 0.65,
+            "bm25_score": 1.2,
+            "content": "stratagems, must learn the art of war. Sun Tzu wrote that supreme excellence consists in breaking resistance without fighting.",
+            "excerpt": "stratagems, must learn the art of war.",
+        }
+    ]
+    ans = synthesize_extractive_answer(
+        query="what is supreme excellence in the art of war",
+        hits=sample_hits,
+        trace={"held_back_chunks": 0, "unlocked_chunks": 1},
+        language="English",
+        scope_label="The Art of War",
+    )
+    assert not ans.startswith("stratagems,")
+    assert "supreme excellence" in ans

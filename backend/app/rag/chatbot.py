@@ -35,6 +35,8 @@ PROGRESS_PATTERNS = re.compile(
 OVERVIEW_PATTERNS = re.compile(
     r"("
     r"\bwhat is it\b|"
+    r"\bwhat about\b|"
+    r"\bhow about\b|"
     r"\bwhat(?:'s| is) .+ about\b|"
     r"\btell me about\b|"
     r"\boverview of\b|"
@@ -254,13 +256,16 @@ def classify_user_intent(
     if PROGRESS_PATTERNS.search(low):
         return "reading_progress", detected_book
 
-    if detected_book and OVERVIEW_PATTERNS.search(low):
+    words = low.split()
+    if detected_book and (
+        OVERVIEW_PATTERNS.search(low)
+        or (len(words) <= 6 and not BOOK_FACT_CUES.search(low) and not DISCOVERY_PATTERNS.search(low))
+    ):
         return "book_overview", detected_book
 
     if DISCOVERY_PATTERNS.search(low) and not BOOK_FACT_CUES.search(low):
         return "chat_discovery", detected_book
 
-    words = low.split()
     if len(words) <= 3 and not BOOK_FACT_CUES.search(low) and "?" not in msg:
         if any(g in words for g in ("hi", "hello", "hey", "yo", "sup", "thanks", "thank")):
             return "chat_discovery", detected_book
@@ -506,6 +511,9 @@ def synthesize_offline_chat_reply(
         )
 
     res = search_result or {"hits": [], "trace": {"held_back_chunks": 0, "unlocked_chunks": 0}}
+    if not res["hits"] and target_book is not None:
+        blurb = (target_book.get("description") or target_book.get("subtitle") or "No synopsis available.").strip()
+        return f"**{target_book['title']}** by {target_book['author']} (*{target_book['genre']}*):\n\n{blurb}"
     if not res["hits"] and referenced_books:
         bullets = "\n".join(
             f"- **{b['title']}** by {b['author']}: {(b.get('description') or b.get('subtitle') or 'No synopsis available.').strip()}"

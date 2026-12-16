@@ -72,7 +72,7 @@ function populateSettingsModal() {
   $("topKVal").textContent = String(state.settings.topK);
 
   const select = $("ollamaModelSelect");
-  select.replaceChildren(el("option", null, "Auto-pick installed model"));
+  select.replaceChildren(el("option", null, "Auto-pick chat model"));
   select.firstChild.value = "";
   const models = state.providersInfo?.ollama?.models || [];
   for (const m of models) {
@@ -80,11 +80,17 @@ function populateSettingsModal() {
     opt.value = m;
     select.append(opt);
   }
+  if (state.settings.ollamaModel && models.length && !models.includes(state.settings.ollamaModel)) {
+    // Clear stale embedding-only or removed model saved earlier in localStorage
+    state.settings.ollamaModel = "";
+    saveSettings();
+  }
   select.value = state.settings.ollamaModel || "";
 
+  const embedName = state.providersInfo?.embedding_model || "built-in";
   $("providerStatusLine").textContent = state.providersInfo?.ollama?.available
-    ? `Local Ollama online (${models.length} Transformer models: ${models.join(", ") || "none"}).`
-    : "Local Ollama not detected — using built-in search synthesis unless an API key is provided.";
+    ? `Ollama online · Chat models: ${models.join(", ") || "none"} · Search embeddings: ${embedName}`
+    : "Local Ollama not detected — using offline search synthesis unless an API key is provided.";
 }
 
 async function enterAppWithUser(user) {
@@ -158,7 +164,7 @@ async function sendChatMessage(text) {
           assistantMsg.intent = payload.intent || "book_rag";
         },
         onMeta(meta) {
-          assistantMsg.provider = meta.provider || "Transformer";
+          assistantMsg.provider = meta.provider || "Model";
           renderChatView(handlers);
         },
         onToken(tok) {

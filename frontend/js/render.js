@@ -132,16 +132,18 @@ export function renderHeaderAndAccount() {
   }
 
   const prov = state.providersInfo;
-  const ollamaUp = Boolean(prov?.ollama?.available && prov?.ollama?.models?.length);
-  let activeModel = "Search-only (Ollama off)";
-  if (state.settings.provider === "ollama" && ollamaUp) {
-    activeModel = state.settings.ollamaModel || prov?.ollama?.models?.[0] || "Ollama Transformer";
-  } else if (state.settings.provider === "auto" && ollamaUp) {
-    activeModel = state.settings.ollamaModel || prov?.ollama?.models?.[0] || "Ollama Transformer";
+  const ollamaModels = prov?.ollama?.models || [];
+  const ollamaUp = Boolean(prov?.ollama?.available && ollamaModels.length);
+  const pickedOllama = ollamaModels.includes(state.settings.ollamaModel)
+    ? state.settings.ollamaModel
+    : prov?.ollama?.default_model || ollamaModels[0] || "Ollama";
+  let activeModel = "Offline Search";
+  if ((state.settings.provider === "ollama" || state.settings.provider === "auto") && ollamaUp) {
+    activeModel = pickedOllama;
   } else if (state.settings.provider === "gemini" || (state.settings.provider === "auto" && (state.settings.geminiApiKey || prov?.gemini_env_configured))) {
-    activeModel = "Gemini Transformer";
+    activeModel = "Gemini";
   } else if (state.settings.provider === "openai" || (state.settings.provider === "auto" && (state.settings.openaiApiKey || prov?.openai_env_configured))) {
-    activeModel = "OpenAI Transformer";
+    activeModel = "OpenAI";
   }
   $("modelPillLabel").textContent = activeModel;
   $("accountSubText").textContent = state.user?.is_guest ? `Guest · ${activeModel}` : activeModel;

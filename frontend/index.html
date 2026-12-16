@@ -118,7 +118,7 @@
           <span id="accountAvatar" class="avatar">R</span>
           <span class="account-meta">
             <strong id="accountNameText">Reader</strong>
-            <small id="accountSubText">Transformer AI</small>
+            <small id="accountSubText">Local Model</small>
           </span>
         </button>
         <div class="footer-actions">
@@ -145,7 +145,7 @@
               <rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/>
             </svg>
           </button>
-          <button type="button" id="modelPillBtn" class="model-pill" title="Select Transformer model">
+          <button type="button" id="modelPillBtn" class="model-pill" title="Select chat model">
             <span id="modelPillLabel">Fog Librarian</span>
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
               <path d="m6 9 6 6 6-6"/>
@@ -438,26 +438,26 @@
     </div>
   </dialog>
 
-  <!-- MODAL: TRANSFORMER & AI SETTINGS -->
+  <!-- MODAL: MODEL & SEARCH SETTINGS -->
   <dialog id="settingsModal" class="modal">
     <div class="modal-head">
-      <h3>Transformer &amp; Search Settings</h3>
+      <h3>Model &amp; Search Settings</h3>
       <button type="button" class="icon-btn" data-close="settingsModal">✕</button>
     </div>
     <form id="settingsForm" class="stack-form">
-      <label><span>AI Chatbot Model Provider</span>
+      <label><span>Chat Model Provider</span>
         <select id="providerSelect">
-          <option value="auto">Auto (Local Ollama Transformer → API → Built-in)</option>
-          <option value="ollama">Local Ollama Transformer</option>
+          <option value="auto">Auto (Local Ollama → API → Offline Search)</option>
+          <option value="ollama">Local Ollama</option>
           <option value="gemini">Google Gemini</option>
           <option value="openai">OpenAI-Compatible</option>
-          <option value="extractive">Built-in Offline Search Reply</option>
+          <option value="extractive">Offline Search Only</option>
         </select>
       </label>
       <div class="two-col">
         <label><span>Ollama URL</span><input type="text" id="ollamaUrlInput" value="http://127.0.0.1:11434"></label>
-        <label><span>Ollama Transformer Model</span>
-          <select id="ollamaModelSelect"><option value="">Auto-pick installed model</option></select>
+        <label><span>Ollama Chat Model</span>
+          <select id="ollamaModelSelect"><option value="">Auto-pick chat model</option></select>
         </label>
       </div>
       <div class="two-col">
