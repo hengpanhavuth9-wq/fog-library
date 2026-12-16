@@ -65,6 +65,10 @@ async function refreshProviders() {
 
 function populateSettingsModal() {
   $("providerSelect").value = state.settings.provider;
+  if (state.settings.ollamaBaseUrl === "http://localhost:11434") {
+    state.settings.ollamaBaseUrl = "http://127.0.0.1:11434";
+    saveSettings();
+  }
   $("ollamaUrlInput").value = state.settings.ollamaBaseUrl;
   $("geminiKeyInput").value = state.settings.geminiApiKey;
   $("openaiKeyInput").value = state.settings.openaiApiKey;
@@ -72,7 +76,8 @@ function populateSettingsModal() {
   $("topKVal").textContent = String(state.settings.topK);
 
   const select = $("ollamaModelSelect");
-  select.replaceChildren(el("option", null, "Auto-pick chat model"));
+  const defaultModel = state.providersInfo?.ollama?.default_model || "";
+  select.replaceChildren(el("option", null, defaultModel ? `Auto (${defaultModel})` : "Auto"));
   select.firstChild.value = "";
   const models = state.providersInfo?.ollama?.models || [];
   for (const m of models) {
@@ -87,10 +92,9 @@ function populateSettingsModal() {
   }
   select.value = state.settings.ollamaModel || "";
 
-  const embedName = state.providersInfo?.embedding_model || "built-in";
   $("providerStatusLine").textContent = state.providersInfo?.ollama?.available
-    ? `Ollama online · Chat models: ${models.join(", ") || "none"} · Search embeddings: ${embedName}`
-    : "Local Ollama not detected — using offline search synthesis unless an API key is provided.";
+    ? "● Running locally on your PC"
+    : "○ Local Ollama offline — using offline search";
 }
 
 async function enterAppWithUser(user) {

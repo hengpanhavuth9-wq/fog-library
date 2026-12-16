@@ -438,38 +438,47 @@
     </div>
   </dialog>
 
-  <!-- MODAL: MODEL & SEARCH SETTINGS -->
+  <!-- MODAL: MODEL SETTINGS -->
   <dialog id="settingsModal" class="modal">
     <div class="modal-head">
-      <h3>Model &amp; Search Settings</h3>
+      <h3>Model</h3>
       <button type="button" class="icon-btn" data-close="settingsModal">✕</button>
     </div>
     <form id="settingsForm" class="stack-form">
-      <label><span>Chat Model Provider</span>
-        <select id="providerSelect">
-          <option value="auto">Auto (Local Ollama → API → Offline Search)</option>
-          <option value="ollama">Local Ollama</option>
-          <option value="gemini">Google Gemini</option>
-          <option value="openai">OpenAI-Compatible</option>
-          <option value="extractive">Offline Search Only</option>
-        </select>
-      </label>
-      <div class="two-col">
-        <label><span>Ollama URL</span><input type="text" id="ollamaUrlInput" value="http://127.0.0.1:11434"></label>
-        <label><span>Ollama Chat Model</span>
-          <select id="ollamaModelSelect"><option value="">Auto-pick chat model</option></select>
-        </label>
-      </div>
-      <div class="two-col">
-        <label><span>Gemini API Key (session only)</span><input type="password" id="geminiKeyInput" placeholder="Optional AIza..."></label>
-        <label><span>OpenAI API Key (session only)</span><input type="password" id="openaiKeyInput" placeholder="Optional sk-..."></label>
-      </div>
-      <label><span>Passages Retrieved per Turn: <strong id="topKVal">6</strong></span>
-        <input type="range" id="topKSlider" min="3" max="10" step="1" value="6">
+      <label><span>Chat Model</span>
+        <select id="ollamaModelSelect"><option value="">Auto</option></select>
       </label>
       <p id="providerStatusLine" class="muted small"></p>
+
+      <details class="advanced-box">
+        <summary>Advanced (API keys &amp; search)</summary>
+        <div class="stack-form" style="margin-top:10px">
+          <label><span>Provider</span>
+            <select id="providerSelect">
+              <option value="auto">Auto (Local Ollama → API → Offline)</option>
+              <option value="ollama">Local Ollama</option>
+              <option value="gemini">Google Gemini</option>
+              <option value="openai">OpenAI-Compatible</option>
+              <option value="extractive">Offline Search Only</option>
+            </select>
+          </label>
+          <div class="two-col">
+            <label><span>Ollama URL</span><input type="text" id="ollamaUrlInput" value="http://127.0.0.1:11434"></label>
+            <label><span>Passages per Turn: <strong id="topKVal">6</strong></span>
+              <input type="range" id="topKSlider" min="3" max="10" step="1" value="6">
+            </label>
+          </div>
+          <div class="two-col">
+            <label><span>Gemini API Key (session only)</span><input type="password" id="geminiKeyInput" placeholder="Optional AIza..."></label>
+            <label><span>OpenAI API Key (session only)</span><input type="password" id="openaiKeyInput" placeholder="Optional sk-..."></label>
+          </div>
+          <div class="row">
+            <button type="button" id="refreshModelsBtn" class="btn-ghost sm">Refresh Local Models</button>
+          </div>
+        </div>
+      </details>
+
       <div class="row end">
-        <button type="button" id="refreshModelsBtn" class="btn-ghost">Refresh Ollama</button>
         <button type="submit" class="btn-primary">Save</button>
       </div>
     </form>

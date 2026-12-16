@@ -981,3 +981,25 @@ dialog.lightbox-modal {
   border-radius: 8px;
   background: #fff;
 }
+
+.advanced-box {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: var(--surface-2);
+}
+.advanced-box > summary {
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--muted);
+  user-select: none;
+  list-style: none;
+}
+.advanced-box > summary::before {
+  content: "▸ ";
+  display: inline-block;
+  transition: transform .15s;
+}
+.advanced-box[open] > summary::before {
+  content: "▾ ";
+}
