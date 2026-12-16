@@ -191,11 +191,11 @@ async function openBookAtChapter(bookId, chapterId = null, peek = false) {
   let targetId = chapterId;
   if (!targetId) {
     const recentEntry = state.recentBooks.find((r) => r.book_id === bookId);
-    if (recentEntry?.last_chapter_id && chapters.some((c) => c.id === recentEntry.last_chapter_id)) {
+    if (recentEntry?.last_read_at && recentEntry?.last_chapter_id && chapters.some((c) => c.id === recentEntry.last_chapter_id)) {
       targetId = recentEntry.last_chapter_id;
     } else {
-      const cur = detail.book.current_chapter || 1;
-      const found = chapters.find((c) => c.chapter_number === cur) || chapters[0];
+      const cur = detail.book.current_chapter || 0;
+      const found = (cur > 0 ? chapters.find((c) => c.chapter_number === cur) : null) || chapters[0];
       targetId = found?.id || null;
     }
   }
@@ -766,13 +766,13 @@ function bindEvents() {
     $("topKVal").textContent = e.target.value;
   };
   $("refreshModelsBtn").onclick = () => {
-    state.settings.ollamaBaseUrl = $("ollamaUrlInput").value.trim() || "http://localhost:11434";
+    state.settings.ollamaBaseUrl = $("ollamaUrlInput").value.trim() || "http://127.0.0.1:11434";
     refreshProviders();
   };
   $("settingsForm").onsubmit = (e) => {
     e.preventDefault();
     state.settings.provider = $("providerSelect").value;
-    state.settings.ollamaBaseUrl = $("ollamaUrlInput").value.trim() || "http://localhost:11434";
+    state.settings.ollamaBaseUrl = $("ollamaUrlInput").value.trim() || "http://127.0.0.1:11434";
     state.settings.ollamaModel = $("ollamaModelSelect").value;
     state.settings.geminiApiKey = $("geminiKeyInput").value.trim();
     state.settings.openaiApiKey = $("openaiKeyInput").value.trim();

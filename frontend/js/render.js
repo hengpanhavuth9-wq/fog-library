@@ -133,8 +133,10 @@ export function renderHeaderAndAccount() {
 
   const prov = state.providersInfo;
   const ollamaUp = Boolean(prov?.ollama?.available && prov?.ollama?.models?.length);
-  let activeModel = "Built-in AI";
-  if (state.settings.provider === "ollama" || (state.settings.provider === "auto" && ollamaUp)) {
+  let activeModel = "Search-only (Ollama off)";
+  if (state.settings.provider === "ollama" && ollamaUp) {
+    activeModel = state.settings.ollamaModel || prov?.ollama?.models?.[0] || "Ollama Transformer";
+  } else if (state.settings.provider === "auto" && ollamaUp) {
     activeModel = state.settings.ollamaModel || prov?.ollama?.models?.[0] || "Ollama Transformer";
   } else if (state.settings.provider === "gemini" || (state.settings.provider === "auto" && (state.settings.geminiApiKey || prov?.gemini_env_configured))) {
     activeModel = "Gemini Transformer";
@@ -148,6 +150,43 @@ export function renderHeaderAndAccount() {
 export function renderSidebar(handlers) {
   $("navNewChat").classList.toggle("active", state.view === "chat" && !state.activeConversationId);
   $("navLibrary").classList.toggle("active", state.view === "library");
+
+  // Books Read history list (only books the reader has actually opened)
+  const booksSection = $("booksReadSection");
+  const booksList = $("booksReadList");
+  const readBooks = state.recentBooks.filter((item) => Boolean(item.last_read_at)).slice(0, 8);
+  if (booksSection && booksList) {
+    booksSection.hidden = readBooks.length === 0;
+    booksList.replaceChildren();
+    for (const item of readBooks) {
+      const isActive = state.view === "reader" && state.readerChapterData?.book_id === item.book_id;
+      const row = el("div", `side-row${isActive ? " active" : ""}`);
+
+      const mainBtn = el("button", "side-row-main");
+      mainBtn.type = "button";
+      mainBtn.title = `${item.title} — Continue Ch. ${item.last_chapter_number}`;
+      mainBtn.onclick = () => handlers.onOpenBookLastRead(item);
+
+      const dot = el("span", "spine-dot");
+      dot.style.background = item.cover_accent || "var(--accent)";
+      mainBtn.append(
+        dot,
+        el("span", "side-row-title", item.title),
+        el("span", "chap-tag", `Ch.${item.last_chapter_number}`)
+      );
+
+      const chatBtn = el("button", "side-row-action", "💬");
+      chatBtn.type = "button";
+      chatBtn.title = `Ask AI about ${item.title}`;
+      chatBtn.onclick = (e) => {
+        e.stopPropagation();
+        handlers.onScopeBookAndChat(item.book_id);
+      };
+
+      row.append(mainBtn, chatBtn);
+      booksList.append(row);
+    }
+  }
 
   // Recent Chats list
   const chatsList = $("recentChatsList");
@@ -273,7 +312,7 @@ export function renderChatView(handlers) {
       const card = el("button", "shelf-card");
       card.type = "button";
       card.title = `${item.title} — ${item.last_read_at ? `continue Ch. ${item.last_chapter_number}` : "start reading"}`;
-      card.onclick = () => handlers.onOpenBookLastRead(item);
+      card.onclick = () => (item.last_read_at ? handlers.onOpenBookLastRead(item) : handlers.onOpenBook(item.book_id));
       card.append(
         bookCover(book),
         el("strong", "shelf-title", item.title),

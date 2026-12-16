@@ -88,8 +88,11 @@ def get_user_progress_map(conn: sqlite3.Connection, user_id: str | None) -> dict
 
     progress: dict[str, tuple[int, bool]] = {}
     for b in books:
-        default_chap = b["default_bookmark"] if b["default_bookmark"] is not None else b["max_chap"]
-        progress[b["id"]] = (int(default_chap), True)
+        if b["default_bookmark"] is not None:
+            progress[b["id"]] = (int(b["default_bookmark"]), True)
+        else:
+            # Unread books start at 0 chapters read with Spoiler Shield off until user enables it
+            progress[b["id"]] = (0, False)
 
     if user_id:
         rows = conn.execute(

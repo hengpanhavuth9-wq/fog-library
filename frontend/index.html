@@ -102,6 +102,10 @@
       </nav>
 
       <div class="sidebar-scroll">
+        <div class="side-section" id="booksReadSection" hidden>
+          <div class="side-section-label">Books Read</div>
+          <div id="booksReadList" class="side-list"></div>
+        </div>
         <div class="side-section">
           <div class="side-section-label">Recent</div>
           <div id="recentChatsList" class="side-list"></div>
@@ -415,7 +419,7 @@
         </select>
       </label>
       <div class="two-col">
-        <label><span>Ollama URL</span><input type="text" id="ollamaUrlInput" value="http://localhost:11434"></label>
+        <label><span>Ollama URL</span><input type="text" id="ollamaUrlInput" value="http://127.0.0.1:11434"></label>
         <label><span>Ollama Transformer Model</span>
           <select id="ollamaModelSelect"><option value="">Auto-pick installed model</option></select>
         </label>

@@ -14,9 +14,10 @@ from .retriever import extract_query_tokens
 
 async def detect_ollama(base_url: str | None = None) -> dict:
     url = (base_url or settings.ollama_base_url).rstrip("/")
+    probe_url = url.replace("://localhost:", "://127.0.0.1:")
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(1.5, connect=1.0)) as client:
-            resp = await client.get(f"{url}/api/tags")
+        async with httpx.AsyncClient(timeout=httpx.Timeout(0.8, connect=0.4)) as client:
+            resp = await client.get(f"{probe_url}/api/tags")
             if resp.status_code == 200:
                 data = resp.json()
                 models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
@@ -129,14 +130,15 @@ def synthesize_extractive_answer(
             f"“{hits[0]['chapter_title']}” [{hits[0]['citation']}]."
         )
 
-    # Extract top sentences across top hits
+    # Extract top sentences across top hits, cleaning Gutenberg footnote noise
     scored_sentences: list[tuple[float, str, str]] = []
     seen_sentences: set[str] = set()
     for rank_idx, h in enumerate(hits[:4]):
-        sents = re.split(r"(?<=[.!?])\s+", re.sub(r"\s+", " ", h["content"]).strip())
+        cleaned_content = re.sub(r"\[[^\]]{12,}\]", " ", h["content"])
+        sents = re.split(r"(?<=[.!?])\s+", re.sub(r"\s+", " ", cleaned_content).strip())
         for s_idx, sent in enumerate(sents):
-            sent = sent.strip()
-            if len(sent) < 24 or sent in seen_sentences:
+            sent = re.sub(r"^\d+\.\s+", "", sent.strip()).strip()
+            if len(sent) < 28 or sent in seen_sentences:
                 continue
             seen_sentences.add(sent)
             s_low = sent.lower()
@@ -205,9 +207,10 @@ async def _call_ollama(
     model: str,
     base_url: str,
 ) -> str:
+    clean_url = base_url.rstrip("/").replace("://localhost:", "://127.0.0.1:")
     async with httpx.AsyncClient(timeout=httpx.Timeout(45.0, connect=3.0)) as client:
         resp = await client.post(
-            f"{base_url.rstrip('/')}/api/chat",
+            f"{clean_url}/api/chat",
             json={
                 "model": model,
                 "messages": messages,
@@ -225,10 +228,11 @@ async def _stream_ollama(
     model: str,
     base_url: str,
 ) -> AsyncIterator[str]:
+    clean_url = base_url.rstrip("/").replace("://localhost:", "://127.0.0.1:")
     async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=3.0)) as client:
         async with client.stream(
             "POST",
-            f"{base_url.rstrip('/')}/api/chat",
+            f"{clean_url}/api/chat",
             json={
                 "model": model,
                 "messages": messages,

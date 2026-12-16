@@ -395,3 +395,55 @@ def test_legacy_db_migration(tmp_path: Path):
         seed.seed_database(migrated)
         count = migrated.execute("SELECT COUNT(*) FROM books").fetchone()[0]
         assert count == 12
+
+
+def test_unread_starts_at_ch1_and_progress_intents(client: TestClient):
+    headers = _auth_headers(client)
+
+    # Unread books must start at Chapter 1 (not last chapter) and show 0 chapters read
+    recent_before = client.get("/api/reading/recent", headers=headers).json()["recent"]
+    art_of_war = next(r for r in recent_before if r["book_id"] == "book_art_of_war")
+    assert art_of_war["current_chapter"] == 0
+    assert art_of_war["last_chapter_number"] == 1
+    assert art_of_war["last_read_at"] is None
+
+    # Open Chapter 1 and Chapter 2 of Art of War -> progress advances naturally
+    client.get("/api/books/book_art_of_war/chapters/book_art_of_war_ch1", headers=headers)
+    client.get("/api/books/book_art_of_war/chapters/book_art_of_war_ch2", headers=headers)
+    recent_after = client.get("/api/reading/recent", headers=headers).json()["recent"]
+    assert recent_after[0]["book_id"] == "book_art_of_war"
+    assert recent_after[0]["current_chapter"] == 2
+    assert recent_after[0]["last_chapter_number"] == 2
+
+    # Create a conversation and test reading_progress + book_overview intents
+    conv_id = client.post("/api/chat/conversations", json={"title": "New chat"}, headers=headers).json()["conversation"]["id"]
+
+    with client.stream(
+        "POST",
+        f"/api/chat/conversations/{conv_id}/messages/stream",
+        json={"message": "how many chapter did i read so far", "provider": "extractive"},
+        headers=headers,
+    ) as r_prog:
+        assert r_prog.status_code == 200
+        sse_prog = "".join(r_prog.iter_text())
+        assert "reading_progress" in sse_prog
+        assert "The Art of War" in sse_prog
+        assert "Ch. 2 / 6" in sse_prog
+
+    # Put Sherlock at Ch. 0 with Spoiler Shield ON and ask what it is about -> Stage 0 blurb
+    client.put(
+        "/api/books/book_sherlock/progress",
+        json={"current_chapter": 0, "spoiler_shield_enabled": True},
+        headers=headers,
+    )
+    with client.stream(
+        "POST",
+        f"/api/chat/conversations/{conv_id}/messages/stream",
+        json={"message": "The Adventures of Sherlock Holmes what is it", "provider": "extractive"},
+        headers=headers,
+    ) as r_over:
+        assert r_over.status_code == 200
+        sse_over = "".join(r_over.iter_text())
+        assert "book_overview" in sse_over
+        assert "Arthur Conan Doyle" in sse_over
+        assert "Ch. 0 / 6" in sse_over

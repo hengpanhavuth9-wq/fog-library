@@ -38,7 +38,7 @@ export const state = {
   providersInfo: null,
   settings: {
     provider: savedSettings.provider || "auto",
-    ollamaBaseUrl: savedSettings.ollamaBaseUrl || "http://localhost:11434",
+    ollamaBaseUrl: savedSettings.ollamaBaseUrl || "http://127.0.0.1:11434",
     ollamaModel: savedSettings.ollamaModel || "",
     topK: Number(savedSettings.topK) || 6,
     geminiApiKey: sessionStorage.getItem("fog_gemini_key") || "",

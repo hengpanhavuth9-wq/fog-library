@@ -18,6 +18,32 @@ from .generator import (
 )
 from .retriever import search_library
 
+PROGRESS_PATTERNS = re.compile(
+    r"("
+    r"\bhow many (?:chapters?|books?) (?:did|have) i read\b|"
+    r"\bwhat (?:have i|did i) read\b|"
+    r"\bmy (?:reading )?progress\b|"
+    r"\bwhich books (?:have i|did i) read\b|"
+    r"\bwhat chapter am i on\b|"
+    r"\bwhere did i (?:stop|leave off)\b|"
+    r"\bmy bookmarks?\b|"
+    r"\bchapters? read so far\b"
+    r")",
+    re.IGNORECASE,
+)
+
+OVERVIEW_PATTERNS = re.compile(
+    r"("
+    r"\bwhat is it\b|"
+    r"\bwhat(?:'s| is) .+ about\b|"
+    r"\btell me about\b|"
+    r"\boverview of\b|"
+    r"\bdescribe (?:the )?book\b|"
+    r"\bintroduce\b"
+    r")",
+    re.IGNORECASE,
+)
+
 DISCOVERY_PATTERNS = re.compile(
     r"\b("
     r"hi|hello|hey|good morning|good evening|good afternoon|greetings|"
@@ -64,31 +90,46 @@ BOOK_ALIASES: list[tuple[str, str]] = [
 ]
 
 
+def _detect_book_in_message(low: str, books: list[dict], active_book_id: str | None) -> str | None:
+    if active_book_id:
+        return active_book_id
+    for alias, bid in BOOK_ALIASES:
+        if alias in low:
+            # Verify the alias book actually exists in the current library
+            if any(b["id"] == bid for b in books):
+                return bid
+    # Match longest book title first so "The Art of War" matches before shorter substrings
+    for b in sorted(books, key=lambda x: len(x.get("title", "")), reverse=True):
+        title_l = (b.get("title") or "").lower().strip()
+        if not title_l:
+            continue
+        if title_l in low:
+            return b["id"]
+        short = re.sub(r"^(?:the|a|an)\s+", "", title_l)
+        if len(short) >= 5 and short in low:
+            return b["id"]
+    return None
+
+
 def classify_user_intent(
     message: str,
     books: list[dict],
     active_book_id: str | None = None,
 ) -> tuple[str, str | None]:
-    """Return (intent: 'chat_discovery' | 'book_rag', detected_book_id)."""
+    """Return (intent, detected_book_id)."""
     msg = message.strip()
     low = msg.lower()
+    detected_book = _detect_book_in_message(low, books, active_book_id)
 
-    detected_book = active_book_id
-    if not detected_book:
-        for alias, bid in BOOK_ALIASES:
-            if alias in low:
-                detected_book = bid
-                break
-        if not detected_book:
-            for b in books:
-                if b["title"].lower() in low:
-                    detected_book = b["id"]
-                    break
+    if PROGRESS_PATTERNS.search(low):
+        return "reading_progress", detected_book
+
+    if detected_book and OVERVIEW_PATTERNS.search(low):
+        return "book_overview", detected_book
 
     if DISCOVERY_PATTERNS.search(low) and not BOOK_FACT_CUES.search(low):
         return "chat_discovery", detected_book
 
-    # Very short greeting without question words -> discovery
     words = low.split()
     if len(words) <= 3 and not BOOK_FACT_CUES.search(low) and "?" not in msg:
         if any(g in words for g in ("hi", "hello", "hey", "yo", "sup", "thanks", "thank")):
@@ -100,11 +141,63 @@ def classify_user_intent(
 def _format_bookshelf_inventory(books: list[dict]) -> str:
     lines = []
     for b in books[:80]:
+        blurb = re.sub(r"\s+", " ", (b.get("description") or "").strip())
+        if len(blurb) > 150:
+            blurb = blurb[:147].rstrip() + "..."
         lines.append(
-            f"- {b['title']} by {b['author']} ({b['genre']}, {b['chapter_count']} chapters; "
-            f"reader bookmark: Ch. {b['current_chapter']}/{b['chapter_count']})"
+            f"- {b['title']} by {b['author']} ({b['genre']}, {b['chapter_count']} ch., "
+            f"bookmark Ch. {b['current_chapter']}/{b['chapter_count']}): {blurb}"
         )
     return "\n".join(lines)
+
+
+def _fetch_reading_progress_summary(
+    conn: sqlite3.Connection,
+    user_id: str | None,
+    books: list[dict],
+) -> dict:
+    """Summarize real per-user reading progress from SQLite."""
+    book_by_id = {b["id"]: b for b in books}
+    entries: list[dict] = []
+
+    if user_id:
+        rows = conn.execute(
+            """
+            SELECT rp.book_id, rp.current_chapter, rp.spoiler_shield_enabled,
+                   rp.last_chapter_id, rp.last_read_at,
+                   cp.chapter_number AS last_chap_num, cp.title AS last_chap_title
+            FROM reading_progress rp
+            LEFT JOIN chapters cp ON cp.id = rp.last_chapter_id
+            WHERE rp.user_id = ?
+            ORDER BY COALESCE(rp.last_read_at, rp.updated_at) DESC
+            """,
+            (user_id,),
+        ).fetchall()
+        for r in rows:
+            b = book_by_id.get(r["book_id"])
+            if not b:
+                continue
+            if not r["last_read_at"] and int(r["current_chapter"]) == 0:
+                continue
+            entries.append(
+                {
+                    "book_id": r["book_id"],
+                    "title": b["title"],
+                    "current_chapter": int(r["current_chapter"]),
+                    "chapter_count": int(b["chapter_count"]),
+                    "last_chapter_number": r["last_chap_num"] or int(r["current_chapter"]) or 1,
+                    "last_chapter_title": r["last_chap_title"] or "",
+                    "spoiler_shield_enabled": bool(r["spoiler_shield_enabled"]),
+                    "last_read_at": r["last_read_at"],
+                }
+            )
+
+    total_chapters_read = sum(e["current_chapter"] for e in entries)
+    return {
+        "books_started": len(entries),
+        "total_chapters_read": total_chapters_read,
+        "entries": entries,
+    }
 
 
 def build_transformer_chat_messages(
@@ -115,6 +208,8 @@ def build_transformer_chat_messages(
     intent: str,
     language: str,
     scope_label: str,
+    progress_summary: dict | None = None,
+    target_book: dict | None = None,
 ) -> list[dict[str, str]]:
     inventory = _format_bookshelf_inventory(books)
 
@@ -124,6 +219,26 @@ def build_transformer_chat_messages(
     held_back = trace.get("held_back_chunks", 0)
 
     evidence_sections = []
+    if progress_summary is not None:
+        lines = [
+            f"READER PROGRESS SUMMARY: {progress_summary['books_started']} books started, "
+            f"{progress_summary['total_chapters_read']} chapters read across the library."
+        ]
+        for e in progress_summary["entries"]:
+            lines.append(
+                f"- {e['title']}: Ch. {e['current_chapter']} / {e['chapter_count']} "
+                f"(last opened: Ch. {e['last_chapter_number']} {e['last_chapter_title']})"
+            )
+        evidence_sections.append("\n".join(lines))
+
+    if target_book is not None:
+        evidence_sections.append(
+            f"BOOK STAGE-0 BACK-COVER METADATA (ALWAYS SPOILER-SAFE):\n"
+            f"Title: {target_book['title']} by {target_book['author']}\n"
+            f"Genre: {target_book['genre']} ({target_book['chapter_count']} chapters; reader bookmark: Ch. {target_book['current_chapter']})\n"
+            f"Synopsis: {target_book.get('description') or target_book.get('subtitle') or 'No synopsis available.'}"
+        )
+
     for h in hits:
         evidence_sections.append(
             f"[{h['citation']}] {h['book_title']} — Ch. {h['chapter_number']} ({h['chapter_title']}):\n{h['content']}"
@@ -138,18 +253,17 @@ def build_transformer_chat_messages(
     system_prompt = (
         "You are The Fog Librarian, a warm, perceptive AI reading assistant powered by a Transformer language model. "
         "Your job is two-fold:\n"
-        "1. Understand the reader's needs, mood, study goals, or questions through natural conversation—asking a concise helpful follow-up question when recommending books.\n"
-        "2. Answer book and chapter questions strictly from the UNLOCKED EVIDENCE PASSAGES below.\n\n"
+        "1. Understand the reader's needs, reading progress, mood, or book-overview questions naturally—using Stage 0 back-cover synopses even when a book is at Chapter 0.\n"
+        "2. Answer book and chapter plot/content questions strictly from the UNLOCKED EVIDENCE PASSAGES below.\n\n"
         "CRITICAL SPOILER-SAFETY RULES:\n"
         "- NEVER reveal or hint at plot events past the user's current bookmark.\n"
         "- If evidence passages do not contain the answer (or chapters are held back by the Spoiler Shield), state clearly that it is not in what they have unlocked yet.\n"
         "- Cite unlocked evidence inline using exact tags like [C1] or [C2] immediately after supported claims.\n"
-        f"- Always reply in {language}. Keep replies clear, engaging, and concise (around 3–6 sentences or crisp bullet points).\n\n"
+        f"- Always reply in {language}. Keep replies clear, engaging, and concise.\n\n"
         f"LIBRARY BOOKSHELF:\n{inventory}"
     )
 
     messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
-    # Include up to last 8 conversational turns for true multi-turn context
     for turn in history[-8:]:
         role = turn.get("role")
         content = (turn.get("content") or "").strip()
@@ -158,8 +272,8 @@ def build_transformer_chat_messages(
 
     if evidence_sections:
         enriched_user = (
-            f"CURRENT SCOPE: {scope_label} (Held back by Spoiler Shield: {held_back} passages)\n\n"
-            f"UNLOCKED EVIDENCE PASSAGES:\n" + "\n\n".join(evidence_sections) + f"\n\nUSER MESSAGE: {user_message}"
+            f"CURRENT SCOPE: {scope_label} (Intent: {intent}, Held back by Spoiler Shield: {held_back} passages)\n\n"
+            "CONTEXT:\n" + "\n\n".join(evidence_sections) + f"\n\nUSER MESSAGE: {user_message}"
         )
     else:
         enriched_user = (
@@ -178,7 +292,51 @@ def synthesize_offline_chat_reply(
     intent: str,
     language: str,
     scope_label: str,
+    progress_summary: dict | None = None,
+    target_book: dict | None = None,
 ) -> str:
+    if intent == "reading_progress":
+        ps = progress_summary or {"books_started": 0, "total_chapters_read": 0, "entries": []}
+        if not ps["entries"]:
+            if language == "Khmer":
+                return "អ្នកមិនទាន់បានបើកអានជំពូកណាមួយនៅឡើយទេ។ សូមជ្រើសរើសសៀវភៅពី Library ដើម្បីចាប់ផ្តើមអានជំពូកទី ១។"
+            return (
+                "You haven't opened any chapters in this session yet (0 chapters read so far). "
+                "Open any book in **Library** to start at Chapter 1, and your reading progress will update automatically."
+            )
+        if language == "Khmer":
+            lines = "\n".join(
+                f"- **{e['title']}** — ជំពូកទី {e['current_chapter']} / {e['chapter_count']}"
+                for e in ps["entries"]
+            )
+            return f"អ្នកបានចាប់ផ្តើមអាន **{ps['books_started']} ក្បាល** (សរុប **{ps['total_chapters_read']} ជំពូក**)៖\n\n{lines}"
+        lines = "\n".join(
+            f"- **{e['title']}** — Ch. {e['current_chapter']} / {e['chapter_count']}"
+            + (f" *(last opened: Ch. {e['last_chapter_number']}: {e['last_chapter_title']})*" if e["last_chapter_title"] else "")
+            for e in ps["entries"]
+        )
+        return (
+            f"So far you have read **{ps['total_chapters_read']} chapters** across **{ps['books_started']} "
+            f"book{'s' if ps['books_started'] != 1 else ''}**:\n\n{lines}"
+        )
+
+    if intent == "book_overview" and target_book is not None:
+        blurb = (target_book.get("description") or target_book.get("subtitle") or "").strip()
+        shield_note = (
+            f"Your Spoiler Shield bookmark is currently at **Ch. {target_book['current_chapter']} / {target_book['chapter_count']}**."
+            if target_book.get("spoiler_shield_enabled")
+            else f"It has **{target_book['chapter_count']} chapters** ready to read from Chapter 1."
+        )
+        if language == "Khmer":
+            return (
+                f"**{target_book['title']}** និពន្ធដោយ {target_book['author']} ({target_book['genre']}, "
+                f"{target_book['chapter_count']} ជំពូក)៖\n\n{blurb}"
+            )
+        return (
+            f"**{target_book['title']}** by {target_book['author']} (*{target_book['genre']}*):\n\n"
+            f"{blurb}\n\n{shield_note}"
+        )
+
     if intent == "chat_discovery":
         low = user_message.lower()
         matched = [
@@ -198,12 +356,12 @@ def synthesize_offline_chat_reply(
                 f"{lines}\n\nតើអ្នកចង់អានប្រភេទណា ឬសួរអំពីជំពូកណាមួយ?"
             )
         bullets = "\n".join(
-            f"- **{b['title']}** by {b['author']} — *{b['genre']}* ({b['chapter_count']} chapters, bookmark Ch. {b['current_chapter']})"
+            f"- **{b['title']}** by {b['author']} — *{b['genre']}* ({b['chapter_count']} chapters)"
             for b in picks
         )
         return (
             f"Hello! I'm your AI Librarian across **{len(books)} books** in your library. "
-            "Here are a few great places to jump in:\n\n"
+            "Here are a few places to jump in:\n\n"
             f"{bullets}\n\n"
             "Tell me what mood, genre, or topic you're looking for—or ask a question about any book or chapter!"
         )
@@ -247,9 +405,26 @@ async def stream_chat_turn(
     t0 = time.perf_counter()
     intent, detected_book = classify_user_intent(user_message, books, book_id)
 
-    retrieval_book_id = book_id if book_id else (detected_book if intent == "book_rag" else None)
+    progress_summary = None
+    target_book = next((b for b in books if b["id"] == (book_id or detected_book)), None)
     search_res: dict | None = None
-    if intent == "book_rag" or book_id or chapter_id:
+
+    if intent == "reading_progress":
+        progress_summary = _fetch_reading_progress_summary(conn, user_id, books)
+    elif intent == "book_overview":
+        if target_book and (target_book["current_chapter"] > 0 or not target_book["spoiler_shield_enabled"]):
+            search_res = search_library(
+                conn=conn,
+                user_id=user_id,
+                query=user_message,
+                book_id=target_book["id"],
+                chapter_id=None,
+                mode=mode,
+                respect_spoilers=True,
+                top_k=min(3, top_k),
+            )
+    elif intent == "book_rag" or book_id or chapter_id:
+        retrieval_book_id = book_id if book_id else detected_book
         search_res = search_library(
             conn=conn,
             user_id=user_id,
@@ -261,7 +436,6 @@ async def stream_chat_turn(
             top_k=top_k,
         )
     else:
-        # Discovery mode still runs lightweight search if user named a theme/keyword
         search_res = search_library(
             conn=conn,
             user_id=user_id,
@@ -299,9 +473,10 @@ async def stream_chat_turn(
         intent=intent,
         language=language,
         scope_label=scope_label,
+        progress_summary=progress_summary,
+        target_book=target_book,
     )
 
-    # If book_rag found zero unlocked hits and the provider is extractive, explain spoiler shield cleanly
     if provider == "ollama" and model:
         prov_label = f"ollama ({model})"
         yield "meta", {
@@ -327,7 +502,6 @@ async def stream_chat_turn(
                 yield "done", {"provider": prov_label, "model": model, "intent": intent, "total_ms": elapsed}
                 return
 
-    # Non-streaming Transformer providers (Gemini / OpenAI) -> fallback to offline
     text = ""
     used_provider = "extractive"
     used_model = model
@@ -360,6 +534,8 @@ async def stream_chat_turn(
             intent=intent,
             language=language,
             scope_label=scope_label,
+            progress_summary=progress_summary,
+            target_book=target_book,
         )
 
     yield "meta", {

@@ -195,7 +195,7 @@ def _serialize_book_list(conn: sqlite3.Connection, user_id: str | None) -> list[
     out = []
     for r in rows:
         chap_count = int(r["chapter_count"])
-        cur_chap, shield_on = progress_map.get(r["id"], (chap_count, True))
+        cur_chap, shield_on = progress_map.get(r["id"], (0, False))
         out.append(
             {
                 "id": r["id"],
@@ -318,7 +318,7 @@ def get_book(
         (book_id,),
     ).fetchall()
 
-    cur_chap, shield_on = progress_map.get(book_id, (len(chapters), True))
+    cur_chap, shield_on = progress_map.get(book_id, (0, False))
     cur_chap = min(cur_chap, len(chapters)) if chapters else 0
 
     catalog_rows = conn.execute(
@@ -424,7 +424,7 @@ def create_book(
             payload.cover_accent.strip() or "#8c1f33",
             payload.description.strip(),
             json.dumps(suggested),
-            len(payload.chapters),
+            None,
             now,
         ),
     )
@@ -454,15 +454,6 @@ def create_book(
         )
 
     embedding_engine.ensure_corpus_embeddings(conn)
-
-    if user:
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO reading_progress (user_id, book_id, current_chapter, spoiler_shield_enabled, updated_at)
-            VALUES (?, ?, ?, 1, ?)
-            """,
-            (user["id"], book_id, len(payload.chapters), now),
-        )
 
     return {
         "book_id": book_id,
@@ -519,7 +510,7 @@ async def upload_book(
             genre.strip() or "Uploaded Book",
             desc,
             json.dumps(suggested),
-            len(parsed_chapters),
+            None,
             now,
         ),
     )
@@ -555,15 +546,6 @@ async def upload_book(
         )
 
     embedding_engine.ensure_corpus_embeddings(conn)
-
-    if user:
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO reading_progress (user_id, book_id, current_chapter, spoiler_shield_enabled, updated_at)
-            VALUES (?, ?, ?, 1, ?)
-            """,
-            (user["id"], book_id, len(parsed_chapters), now),
-        )
 
     return {
         "book_id": book_id,
@@ -601,7 +583,7 @@ def list_chapters(
         """,
         (book_id,),
     ).fetchall()
-    cur_chap, shield_on = progress_map.get(book_id, (len(rows), True))
+    cur_chap, shield_on = progress_map.get(book_id, (0, False))
     return {
         "chapters": [
             {
@@ -656,8 +638,9 @@ def get_chapter(
             break
 
     can_read = (not locked) or peek
-    if user and can_read:
+    if user and can_read and not (locked and peek):
         now = utc_now_iso()
+        advanced_chap = max(cur_chap, int(row["chapter_number"]))
         conn.execute(
             """
             INSERT INTO reading_progress (
@@ -665,12 +648,14 @@ def get_chapter(
                 last_chapter_id, last_read_at, updated_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id, book_id) DO UPDATE SET
+                current_chapter = MAX(reading_progress.current_chapter, excluded.current_chapter),
                 last_chapter_id = excluded.last_chapter_id,
                 last_read_at = excluded.last_read_at,
                 updated_at = excluded.updated_at
             """,
-            (user["id"], book_id, cur_chap, 1 if shield_on else 0, chapter_id, now, now),
+            (user["id"], book_id, advanced_chap, 1 if shield_on else 0, chapter_id, now, now),
         )
+        cur_chap = advanced_chap
 
     return {
         "chapter": {
@@ -855,7 +840,7 @@ def recent_reading(
     for b in books:
         bid = b["id"]
         chap_count = int(b["chapter_count"])
-        cur_chap, shield_on = progress_map.get(bid, (chap_count, True))
+        cur_chap, shield_on = progress_map.get(bid, (0, False))
         cur_chap = min(cur_chap, chap_count)
         last_cid, last_at = prog_rows.get(bid, (None, None))
 
@@ -866,10 +851,10 @@ def recent_reading(
                 (last_cid, bid),
             ).fetchone()
         if not target_chap:
-            target_num = cur_chap if cur_chap > 0 else 1
+            # Unread books always start at Chapter 1
             target_chap = conn.execute(
-                "SELECT id, chapter_number, title FROM chapters WHERE book_id = ? ORDER BY ABS(chapter_number - ?) ASC LIMIT 1",
-                (bid, target_num),
+                "SELECT id, chapter_number, title FROM chapters WHERE book_id = ? ORDER BY chapter_number ASC LIMIT 1",
+                (bid,),
             ).fetchone()
 
         items.append(
@@ -966,7 +951,7 @@ async def import_gutenberg(
             payload.genre.strip() or "Classic Literature",
             desc,
             json.dumps([f"Summarize Chapter 1 of {clean_title}.", f"Who are the main figures in {clean_title}?"]),
-            len(parsed_chapters),
+            None,
             now,
         ),
     )
@@ -993,16 +978,6 @@ async def import_gutenberg(
         )
 
     embedding_engine.ensure_corpus_embeddings(conn)
-    if user:
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO reading_progress (
-                user_id, book_id, current_chapter, spoiler_shield_enabled,
-                last_chapter_id, last_read_at, updated_at
-            ) VALUES (?, ?, ?, 1, NULL, ?, ?)
-            """,
-            (user["id"], book_id, len(parsed_chapters), now, now),
-        )
 
     return {
         "book_id": book_id,
