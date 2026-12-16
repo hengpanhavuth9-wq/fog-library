@@ -6,8 +6,9 @@ import os
 import sys
 from pathlib import Path
 
-# Keep tests fast & offline-deterministic without downloading large ONNX weights during pytest
+# Keep tests fast & offline-deterministic without requiring Ollama/ONNX during pytest
 os.environ.setdefault("FOG_DISABLE_FASTEMBED", "1")
+os.environ.setdefault("FOG_DISABLE_OLLAMA_EMBED", "1")
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -23,7 +24,7 @@ from backend.app.rag.embeddings import embedding_engine
 @pytest.fixture()
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     test_db = tmp_path / "test_fog_library.db"
-    new_settings = config.Settings(db_path=test_db, disable_fastembed=True)
+    new_settings = config.Settings(db_path=test_db, disable_fastembed=True, disable_ollama_embed=True)
     monkeypatch.setattr(config, "settings", new_settings)
     monkeypatch.setattr(db, "settings", new_settings)
     # Reset embedding engine singleton state cleanly per test module/fixture
@@ -673,3 +674,90 @@ def test_discovery_grounding_and_catalog_no_false_character_match(client: TestCl
     trace_data = json.loads(trace_line[5:].strip())
     assert trace_data["hits"] == []
     assert trace_data["matching_catalog"] == []
+
+
+def test_ollama_embeddinggemma_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import httpx
+    import numpy as np
+    from backend.app.rag import embeddings
+
+    seen_inputs: list[list[str]] = []
+
+    def _fake_vec(text: str) -> list[float]:
+        # Deterministic 768-dim vector hashed from text tokens so similarity is non-zero
+        rng = np.random.default_rng(abs(hash(text)) % (2**31))
+        v = rng.normal(size=768).astype(np.float32)
+        if "wolf" in text.lower() or "jungle" in text.lower():
+            v[:8] += 4.0
+        return (v / np.linalg.norm(v)).tolist()
+
+    class _FakeResp:
+        def __init__(self, status_code: int, body: dict):
+            self.status_code = status_code
+            self._body = body
+
+        def json(self):
+            return self._body
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise httpx.HTTPStatusError("err", request=None, response=None)
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def get(self, url: str):
+            return _FakeResp(200, {"models": [{"name": "embeddinggemma:latest"}]})
+
+        def post(self, url: str, json: dict):
+            inputs = list(json["input"])
+            seen_inputs.append(inputs)
+            return _FakeResp(200, {"embeddings": [_fake_vec(t) for t in inputs]})
+
+    test_db = tmp_path / "gemma_test.db"
+    monkeypatch.setattr(
+        config,
+        "settings",
+        config.Settings(
+            db_path=test_db,
+            ollama_embedding_model="embeddinggemma",
+            embedding_dim=256,
+            disable_ollama_embed=False,
+            disable_fastembed=True,
+        ),
+    )
+    monkeypatch.setattr(db, "settings", config.settings)
+    monkeypatch.setattr(embeddings.httpx, "Client", _FakeClient)
+
+    db.init_db(test_db)
+    with db.db_session(test_db) as conn:
+        from backend.app import seed
+        seed.seed_database(conn)
+
+        engine = embeddings.EmbeddingEngine()
+        engine.ensure_corpus_embeddings(conn)
+        assert engine.backend_kind == "ollama"
+        assert engine.model_name == "embeddinggemma:latest"
+        assert engine.dimension == 256
+
+        meta_row = conn.execute("SELECT value FROM meta WHERE key = 'embed_model'").fetchone()
+        assert meta_row["value"] == "ollama:embeddinggemma:latest:256"
+
+        qvec = engine.embed_query("young boy raised by wolves")
+        assert qvec.shape == (256,)
+        assert abs(float(np.linalg.norm(qvec)) - 1.0) < 1e-4
+
+        # Verify EmbeddingGemma asymmetric prompt prefixes were sent
+        assert any(s.startswith("title: none | text: ") for batch in seen_inputs for s in batch)
+        assert any(s == "task: search result | query: young boy raised by wolves" for batch in seen_inputs for s in batch)
+
+        ids = [r[0] for r in conn.execute("SELECT id FROM chunks LIMIT 5").fetchall()]
+        scores = engine.score_subset(conn, "young boy raised by wolves", ids)
+        assert len(scores) == len(ids)

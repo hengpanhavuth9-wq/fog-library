@@ -30,6 +30,9 @@ class Settings:
         "FOG_FALLBACK_EMBEDDING_MODEL",
         "BAAI/bge-small-en-v1.5",
     )
+    ollama_embedding_model: str = os.getenv("FOG_OLLAMA_EMBEDDING_MODEL", "embeddinggemma-2")
+    embedding_dim: int = int(os.getenv("FOG_EMBEDDING_DIM", "768"))
+    disable_ollama_embed: bool = os.getenv("FOG_DISABLE_OLLAMA_EMBED", "0") == "1"
     disable_fastembed: bool = os.getenv("FOG_DISABLE_FASTEMBED", "0") == "1"
     session_ttl_days: int = 30
     chunk_target_words: int = 180

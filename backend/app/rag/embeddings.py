@@ -1,4 +1,4 @@
-"""Embedding engine with multilingual fastembed ONNX and deterministic TF-IDF+SVD fallback."""
+"""Embedding engine supporting local Ollama EmbeddingGemma, fastembed ONNX, and TF-IDF+SVD fallback."""
 
 from __future__ import annotations
 
@@ -6,15 +6,17 @@ import importlib.util
 import logging
 import sqlite3
 import threading
+import time
 from typing import Sequence
 
+import httpx
 import numpy as np
 from sklearn.decomposition import TruncatedSVD
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.pipeline import FeatureUnion
 from sklearn.preprocessing import normalize
 
-from ..config import settings
+from .. import config
 
 logger = logging.getLogger("fog_library.embeddings")
 
@@ -32,9 +34,10 @@ class EmbeddingEngine:
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
-        self._backend_kind: str | None = None  # "fastembed" | "tfidf_svd"
+        self._backend_kind: str | None = None  # "ollama" | "fastembed" | "tfidf_svd"
         self._model_name: str = "uninitialized"
-        self._dimension: int = 384
+        self._dimension: int = 768
+        self._ollama_url: str = config.settings.ollama_base_url.rstrip("/")
         self._fe_model = None
         self._tfidf: FeatureUnion | None = None
         self._svd: TruncatedSVD | None = None
@@ -57,20 +60,128 @@ class EmbeddingEngine:
     def backend_kind(self) -> str:
         return self._backend_kind or "uninitialized"
 
+    OLLAMA_BATCH_SIZE = 64
+    OLLAMA_MAX_CHARS = 6000
+
+    @staticmethod
+    def _match_ollama_embed_model(installed: list[str], preferred: str) -> str | None:
+        pref = (preferred or "").strip().lower()
+        candidates = [c for c in (pref, "embeddinggemma-2", "embeddinggemma") if c]
+        for cand in candidates:
+            for name in installed:
+                nl = name.lower()
+                if nl == cand or nl == f"{cand}:latest" or nl.startswith(f"{cand}:"):
+                    return name
+        for cand in candidates:
+            for name in installed:
+                if cand in name.lower():
+                    return name
+        return None
+
+    def _try_init_ollama(self) -> bool:
+        cfg = config.settings
+        if cfg.disable_ollama_embed:
+            return False
+        base_url = (cfg.ollama_base_url or "http://127.0.0.1:11434").rstrip("/")
+        try:
+            with httpx.Client(timeout=httpx.Timeout(2.0, connect=0.5)) as client:
+                tags_resp = client.get(f"{base_url}/api/tags")
+                if tags_resp.status_code != 200:
+                    return False
+                models = [m.get("name", "") for m in tags_resp.json().get("models", []) if m.get("name")]
+        except Exception:
+            return False
+
+        matched = self._match_ollama_embed_model(models, cfg.ollama_embedding_model)
+        if not matched:
+            return False
+
+        probe_input = (
+            "title: none | text: The Fog Library initialization probe."
+            if "gemma" in matched.lower()
+            else "The Fog Library initialization probe."
+        )
+        try:
+            with httpx.Client(timeout=httpx.Timeout(30.0, connect=2.0)) as client:
+                resp = client.post(
+                    f"{base_url}/api/embed",
+                    json={"model": matched, "input": [probe_input]},
+                )
+                if resp.status_code != 200:
+                    logger.warning("Ollama embed probe failed for %s: HTTP %s", matched, resp.status_code)
+                    return False
+                embs = resp.json().get("embeddings") or []
+                if not embs or not embs[0]:
+                    return False
+                raw_dim = len(embs[0])
+        except Exception as exc:
+            logger.warning("Could not initialize Ollama embed model %s: %s", matched, exc)
+            return False
+
+        req_dim = int(getattr(cfg, "embedding_dim", 768) or 0)
+        target_dim = raw_dim if req_dim <= 0 else min(raw_dim, req_dim)
+        self._ollama_url = base_url
+        self._backend_kind = "ollama"
+        self._model_name = matched
+        self._dimension = target_dim
+        logger.info("Loaded Ollama embedding model %s (dim=%d, raw=%d)", matched, target_dim, raw_dim)
+        return True
+
+    def _ollama_embed_batch(self, texts: list[str]) -> np.ndarray:
+        """Embed texts in sub-batches via Ollama /api/embed with MRL truncation & L2 norm."""
+        out_chunks: list[np.ndarray] = []
+        base_url = self._ollama_url
+        model = self._model_name
+        with httpx.Client(timeout=httpx.Timeout(120.0, connect=5.0)) as client:
+            for start in range(0, len(texts), self.OLLAMA_BATCH_SIZE):
+                sub = [t[: self.OLLAMA_MAX_CHARS] for t in texts[start : start + self.OLLAMA_BATCH_SIZE]]
+                last_exc: Exception | None = None
+                for attempt in range(2):
+                    try:
+                        resp = client.post(
+                            f"{base_url}/api/embed",
+                            json={"model": model, "input": sub},
+                        )
+                        resp.raise_for_status()
+                        embs = resp.json().get("embeddings") or []
+                        if len(embs) != len(sub):
+                            raise RuntimeError(
+                                f"Ollama /api/embed returned {len(embs)} embeddings for {len(sub)} inputs."
+                            )
+                        arr = np.asarray(embs, dtype=np.float32)
+                        if arr.shape[1] > self._dimension:
+                            arr = arr[:, : self._dimension]
+                        out_chunks.append(_l2_normalize(arr))
+                        last_exc = None
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+                        if attempt == 0:
+                            time.sleep(0.5)
+                if last_exc is not None:
+                    raise last_exc
+        if not out_chunks:
+            return np.zeros((0, self._dimension), dtype=np.float32)
+        return np.vstack(out_chunks).astype(np.float32)
+
     def initialize(self, corpus_texts: Sequence[str] | None = None) -> None:
         with self._lock:
             if self._backend_kind is not None:
                 return
-            if not settings.disable_fastembed:
+            if self._try_init_ollama():
+                return
+
+            cfg = config.settings
+            if not cfg.disable_fastembed:
                 if importlib.util.find_spec("fastembed") is None:
                     logger.info(
-                        "fastembed not installed; using built-in local TF-IDF + SVD dense vector engine."
+                        "Ollama embed & fastembed unavailable; using built-in local TF-IDF + SVD dense vector engine."
                     )
                 else:
                     candidates = [
-                        settings.embedding_model,
+                        cfg.embedding_model,
                         "intfloat/multilingual-e5-small",
-                        settings.fallback_embedding_model,
+                        cfg.fallback_embedding_model,
                     ]
                     for candidate in candidates:
                         try:
@@ -141,6 +252,14 @@ class EmbeddingEngine:
             if self._backend_kind is None:
                 self.initialize(texts)
 
+            if self._backend_kind == "ollama":
+                is_gemma = "gemma" in self._model_name.lower()
+                prepared = [
+                    t if (not is_gemma or t.startswith(("task:", "title:"))) else f"title: none | text: {t}"
+                    for t in texts
+                ]
+                return self._ollama_embed_batch(prepared)
+
             if self._backend_kind == "fastembed" and self._fe_model is not None:
                 vecs = list(self._fe_model.embed(list(texts)))
                 return _l2_normalize(np.asarray(vecs, dtype=np.float32))
@@ -159,9 +278,14 @@ class EmbeddingEngine:
 
     def embed_query(self, query: str) -> np.ndarray:
         text = query.strip() or "library"
-        if self._backend_kind == "fastembed" and "e5" in self._model_name.lower():
-            text = f"query: {text}"
-        return self.embed_texts([text])[0]
+        with self._lock:
+            if self._backend_kind is None:
+                self.initialize([text])
+            if self._backend_kind == "ollama" and "gemma" in self._model_name.lower():
+                text = f"task: search result | query: {text}"
+            elif self._backend_kind == "fastembed" and "e5" in self._model_name.lower():
+                text = f"query: {text}"
+            return self.embed_texts([text])[0]
 
     def invalidate_cache(self) -> None:
         with self._lock:
@@ -180,16 +304,32 @@ class EmbeddingEngine:
         from pathlib import Path
 
         row = conn.execute("PRAGMA database_list").fetchone()
-        db_file = Path(row["file"] if row and row["file"] else str(settings.db_path))
+        db_file = Path(row["file"] if row and row["file"] else str(config.settings.db_path))
         return db_file.with_name(db_file.stem + ".embedder.pkl")
 
     @staticmethod
-    def _meta_sig(conn: sqlite3.Connection) -> str | None:
+    def _meta_val(conn: sqlite3.Connection, key: str) -> str | None:
         try:
-            r = conn.execute("SELECT value FROM meta WHERE key = 'embed_signature'").fetchone()
+            r = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
             return r["value"] if r else None
         except sqlite3.OperationalError:
             return None
+
+    @staticmethod
+    def _meta_sig(conn: sqlite3.Connection) -> str | None:
+        return EmbeddingEngine._meta_val(conn, "embed_signature")
+
+    def _model_key(self) -> str:
+        return f"{self._backend_kind}:{self._model_name}:{self._dimension}"
+
+    def _set_meta(self, conn: sqlite3.Connection, key: str, value: str) -> None:
+        try:
+            conn.execute(
+                "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+        except sqlite3.OperationalError:
+            pass
 
     def _try_load_persisted(self, conn: sqlite3.Connection) -> bool:
         import pickle
@@ -238,7 +378,13 @@ class EmbeddingEngine:
         ).fetchall()
         return [r["content"] for r in rows]
 
-    def ensure_corpus_embeddings(self, conn: sqlite3.Connection, force_reembed: bool = False, progress=None) -> None:
+    def ensure_corpus_embeddings(
+        self,
+        conn: sqlite3.Connection,
+        force_reembed: bool = False,
+        progress=None,
+        commit_every: int = 0,
+    ) -> None:
         with self._lock:
             total = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
             if not total:
@@ -246,7 +392,7 @@ class EmbeddingEngine:
                 self.invalidate_cache()
                 return
 
-            # Another process (e.g. the import script) refit the model -> reload it
+            # Another process (e.g. an import script) refit the TF-IDF+SVD model -> reload it
             if self._backend_kind == "tfidf_svd" and not force_reembed:
                 sig = self._meta_sig(conn)
                 if sig and sig != self._signature:
@@ -254,34 +400,57 @@ class EmbeddingEngine:
                         force_reembed = True
 
             if self._backend_kind is None:
-                if settings.disable_fastembed or importlib.util.find_spec("fastembed") is None:
-                    if not force_reembed and self._try_load_persisted(conn):
-                        pass
+                if not self._try_init_ollama():
+                    cfg = config.settings
+                    if cfg.disable_fastembed or importlib.util.find_spec("fastembed") is None:
+                        if not force_reembed and self._try_load_persisted(conn):
+                            pass
+                        else:
+                            self._init_tfidf_svd(self._sample_texts(conn, total))
+                            self._persist(conn)
+                            force_reembed = True
                     else:
-                        self._init_tfidf_svd(self._sample_texts(conn, total))
-                        self._persist(conn)
-                        force_reembed = True
-                else:
-                    self.initialize(self._sample_texts(conn, total))
+                        self.initialize(self._sample_texts(conn, total))
             elif force_reembed and self._backend_kind == "tfidf_svd":
                 self._init_tfidf_svd(self._sample_texts(conn, total))
                 self._persist(conn)
 
+            model_key = self._model_key()
+            pending_key = f"pending:{model_key}"
+            stored_model = self._meta_val(conn, "embed_model")
             expected_bytes = self._dimension * 4
-            if force_reembed:
-                ids = [r[0] for r in conn.execute("SELECT id FROM chunks ORDER BY id").fetchall()]
-            else:
-                ids = [
-                    r[0]
-                    for r in conn.execute(
-                        "SELECT id FROM chunks WHERE embedding IS NULL OR length(embedding) != ?",
-                        (expected_bytes,),
-                    ).fetchall()
-                ]
+
+            if not force_reembed and stored_model not in (model_key, pending_key):
+                if stored_model is not None or self._backend_kind != "tfidf_svd":
+                    # Cleanly invalidate old-model vectors once so any resume skips completed batches safely
+                    conn.execute("UPDATE chunks SET embedding = NULL")
+                    self._set_meta(conn, "embed_model", pending_key)
+                    if commit_every:
+                        conn.commit()
+            elif force_reembed:
+                conn.execute("UPDATE chunks SET embedding = NULL")
+                self._set_meta(conn, "embed_model", pending_key)
+                if commit_every:
+                    conn.commit()
+
+            ids = [
+                r[0]
+                for r in conn.execute(
+                    "SELECT id FROM chunks WHERE embedding IS NULL OR length(embedding) != ? ORDER BY id",
+                    (expected_bytes,),
+                ).fetchall()
+            ]
             if not ids:
+                if stored_model != model_key:
+                    self._set_meta(conn, "embed_model", model_key)
+                    if commit_every:
+                        conn.commit()
                 return
-            for start in range(0, len(ids), self.EMBED_BATCH):
-                batch = ids[start : start + self.EMBED_BATCH]
+
+            batch_sz = self.OLLAMA_BATCH_SIZE if self._backend_kind == "ollama" else self.EMBED_BATCH
+            since_commit = 0
+            for start in range(0, len(ids), batch_sz):
+                batch = ids[start : start + batch_sz]
                 marks = ",".join("?" * len(batch))
                 rows = conn.execute(f"SELECT id, content FROM chunks WHERE id IN ({marks})", batch).fetchall()
                 vecs = self.embed_texts([r["content"] for r in rows])
@@ -289,8 +458,16 @@ class EmbeddingEngine:
                     "UPDATE chunks SET embedding = ? WHERE id = ?",
                     [(vecs[i].tobytes(), rows[i]["id"]) for i in range(len(rows))],
                 )
+                since_commit += len(rows)
+                if commit_every and since_commit >= commit_every:
+                    conn.commit()
+                    since_commit = 0
                 if progress:
                     progress(min(start + len(batch), len(ids)), len(ids))
+
+            self._set_meta(conn, "embed_model", model_key)
+            if commit_every:
+                conn.commit()
             self.invalidate_cache()
 
     def _load_cache(self, conn: sqlite3.Connection) -> None:
