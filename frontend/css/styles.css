@@ -150,17 +150,24 @@ input[type=text], input[type=email], input[type=password], input[type=search], i
 .auth-brand h1 { font-size: 1.45rem; font-weight: 700; letter-spacing: -0.02em; }
 
 .brand-glyph {
-  width: 42px;
-  height: 42px;
-  border-radius: 12px;
+  width: 44px;
+  height: 44px;
+  border-radius: 10px;
   display: grid;
   place-items: center;
-  background: var(--accent-soft);
-  color: var(--accent);
-  border: 1px solid rgba(124, 131, 255, 0.25);
+  background: transparent;
   flex-shrink: 0;
 }
-.brand-glyph.sm { width: 28px; height: 28px; border-radius: 8px; }
+.brand-glyph.sm { width: 26px; height: 26px; border-radius: 6px; }
+.brand-logo {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+[data-theme="dark"] .brand-logo {
+  filter: invert(1) brightness(0.95);
+}
 
 .seg-tabs {
   display: grid;
@@ -259,28 +266,35 @@ input[type=text], input[type=email], input[type=password], input[type=search], i
 
 .sidebar-scroll {
   flex: 1;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 6px 10px 12px;
   display: grid;
-  gap: 18px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
   align-content: start;
+  scrollbar-width: thin;
 }
 
-.side-section { display: grid; gap: 4px; }
+.side-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; min-width: 0; }
 .side-section-label {
   padding: 4px 10px;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--muted);
-  letter-spacing: 0.02em;
+  letter-spacing: 0.04em;
 }
 
-.side-list { display: grid; gap: 2px; }
+.side-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; min-width: 0; }
 
 .side-row {
   position: relative;
   display: flex;
   align-items: center;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   border-radius: 9px;
 }
 .side-row:hover { background: var(--hover); }
@@ -835,24 +849,24 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.6); backdrop-filter: blur(3
 }
 
 /* ===== Sidebar polish ===== */
-.sidebar { width: 272px; background: linear-gradient(180deg, var(--sidebar-bg), color-mix(in srgb, var(--sidebar-bg) 92%, var(--accent) 8%)); }
-.sidebar-top { padding: 14px 14px 10px; }
-.sidebar-brand { font-size: 15px; letter-spacing: -0.01em; }
-.sidebar-nav { padding: 6px 12px 14px; gap: 3px; border-bottom: 1px solid var(--border); margin-bottom: 6px; }
-.nav-item { padding: 9px 12px; border-radius: 11px; font-size: 14px; position: relative; transition: background-color .15s, color .15s; }
+.sidebar { width: 264px; background: var(--sidebar-bg); overflow: hidden; }
+.sidebar-top { padding: 12px 12px 8px; }
+.sidebar-brand { font-size: 15px; font-weight: 650; letter-spacing: -0.015em; gap: 8px; }
+.sidebar-nav { padding: 4px 10px 10px; gap: 2px; border-bottom: 1px solid var(--border); margin-bottom: 4px; }
+.nav-item { padding: 8px 10px; border-radius: 9px; font-size: 13.5px; position: relative; transition: background-color .15s, color .15s; }
 .nav-item:hover { background: var(--hover); }
 .nav-item:hover svg { color: var(--ink); }
 .nav-item.active { background: var(--accent-soft); color: var(--ink); }
-.nav-item.active::before { content: ""; position: absolute; left: -12px; top: 8px; bottom: 8px; width: 3px; border-radius: 0 3px 3px 0; background: var(--accent); }
+.nav-item.active::before { content: ""; position: absolute; left: -10px; top: 7px; bottom: 7px; width: 3px; border-radius: 0 3px 3px 0; background: var(--accent); }
 .nav-item.active svg { color: var(--accent); }
 .nav-badge { background: var(--surface); }
-.sidebar-scroll { padding: 8px 12px 14px; }
-.side-section-label { text-transform: uppercase; font-size: 10.5px; letter-spacing: .08em; padding: 6px 12px 4px; }
-.side-row { border-radius: 10px; transition: background-color .15s; }
-.side-row-main { padding: 8px 12px; font-size: 13.5px; color: var(--muted); }
+.sidebar-scroll { padding: 6px 10px 12px; }
+.side-section-label { text-transform: uppercase; font-size: 10.5px; letter-spacing: .07em; padding: 6px 10px 3px; }
+.side-row { border-radius: 8px; transition: background-color .15s; }
+.side-row-main { padding: 6px 10px; font-size: 13px; color: var(--muted); }
 .side-row:hover .side-row-main, .side-row.active .side-row-main { color: var(--ink); }
 .side-row.active { background: var(--accent-soft); }
-.sidebar-footer { padding: 12px; border-top: 1px solid var(--border); background: transparent; }
+.sidebar-footer { padding: 10px; border-top: 1px solid var(--border); background: transparent; }
 .account-tile { padding: 7px 9px; border: 1px solid transparent; }
 .account-tile:hover { border-color: var(--border); background: var(--hover); }
 

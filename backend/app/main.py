@@ -30,7 +30,7 @@ from .auth import (
 from .config import settings, FRONTEND_DIR, DATA_DIR
 from .db import db_session, init_db
 from .gutenberg_images import import_illustrations_for_book
-from .rag.chatbot import stream_chat_turn
+from .rag.chatbot import _extract_books_from_text, classify_user_intent, stream_chat_turn
 from .rag.chunker import detect_image_ext, extract_file_with_images, make_summary, split_into_chapters
 from .rag.embeddings import embedding_engine
 from .rag.generator import detect_ollama, generate_answer, stream_answer
@@ -1430,6 +1430,92 @@ def api_history(
 
 # --- Multi-Turn Transformer Chat Endpoints ---
 
+_TITLE_FILLER_RE = re.compile(
+    r"^(?:"
+    r"can you (?:please )?(?:find|tell|show|give|recommend|suggest|explain|summarize)|"
+    r"could you (?:please )?(?:find|tell|show|give|recommend|suggest|explain|summarize)|"
+    r"please |tell me |recommend me |recommend |suggest me |suggest |"
+    r"what books? (?:in this library )?(?:are |deal with |is |do you recommend )?|"
+    r"which books? (?:in this library )?(?:are |deal with |about )?|"
+    r"what about |how about |what is |what's |who are |who is |why does |why did |how does |how did |"
+    r"i want to read |i feel like reading |looking for |"
+    r"some book(?:s)? |a book(?:s)? |about |for me"
+    r")+\s*",
+    re.IGNORECASE,
+)
+
+
+def _make_short_chat_title(
+    message: str,
+    books: list[dict],
+    book_id: str | None = None,
+    intent: str = "",
+) -> str:
+    """Distill a user message + context into a concise <=26-char sidebar chat title."""
+    clean = re.sub(r"[\r\n\\/?!\"']+", " ", (message or "").strip())
+    clean = re.sub(r"\s+", " ", clean).strip(" .,-:;")
+    low = clean.lower()
+
+    if not clean or low in {"hi", "hello", "hey", "yo", "sup", "good morning", "good evening", "good afternoon"}:
+        return "Quick Chat"
+    if intent == "reading_progress":
+        return "Reading Progress"
+
+    # Prefer the detected library book title (shortened cleanly)
+    target = next((b for b in books if b["id"] == book_id), None) if book_id else None
+    if target is None:
+        mentioned = _extract_books_from_text(clean, books)
+        if mentioned:
+            target = mentioned[0]
+    if target is not None:
+        short_book = re.sub(r"\s*[\[\(:;].*$", "", target["title"]).strip()
+        short_book = re.sub(r"^(?:The|A|An)\s+", "", short_book).strip()
+        if len(short_book) <= 26:
+            return short_book
+        words = short_book.split()
+        out = ""
+        for w in words:
+            cand = f"{out} {w}".strip()
+            if len(cand) > 25:
+                break
+            out = cand
+        return out or short_book[:26].rstrip()
+
+    # Strip conversational fluff to extract the 2-4 word topic
+    topic = clean
+    for _ in range(3):
+        updated = _TITLE_FILLER_RE.sub("", topic).strip(" .,-:;")
+        if updated == topic or len(updated) < 3:
+            break
+        topic = updated
+    topic = re.sub(r"\s+(?:for me|in this library|in the library|please|so far)\s*$", "", topic, flags=re.I).strip()
+
+    skip_small = {"a", "an", "the", "me", "some", "my", "to", "of", "in", "on", "for", "with", "is", "are", "it"}
+    lower_words = {"and", "or", "of", "in", "on", "to", "with"}
+    raw_words = [w for w in topic.split() if w]
+    filtered = [w for i, w in enumerate(raw_words) if w.lower() not in skip_small or (i > 0 and w.lower() in lower_words)]
+    if not filtered:
+        filtered = raw_words or clean.split()
+
+    title_words: list[str] = []
+    for i, w in enumerate(filtered[:4]):
+        wl = w.lower()
+        if i > 0 and wl in lower_words:
+            title_words.append(wl)
+        elif w.isupper() and len(w) <= 5:
+            title_words.append(w)
+        else:
+            title_words.append(wl.capitalize())
+
+    res = ""
+    for w in title_words:
+        cand = f"{res} {w}".strip()
+        if len(cand) > 26:
+            break
+        res = cand
+    return res or clean[:26].rstrip()
+
+
 @app.get("/api/chat/conversations")
 def list_conversations(
     conn: sqlite3.Connection = Depends(get_db),
@@ -1594,16 +1680,21 @@ async def stream_conversation_message(
             (user_msg_id, conversation_id, payload.message.strip(), scope_lbl, now),
         )
 
-        # Auto-title conversation on first user message
+        # Auto-title conversation concisely from topic/book on initial turn or after a greeting
+        books_list = _serialize_book_list(conn, user["id"])
+        intent_preview, det_book = classify_user_intent(payload.message.strip(), books_list, payload.book_id)
         new_title = conv["title"]
-        if not history_rows or conv["title"].lower() == "new chat":
-            raw_t = re.sub(r"\s+", " ", payload.message.strip())
-            new_title = (raw_t[:54] + "…") if len(raw_t) > 54 else raw_t
+        if not history_rows or conv["title"].lower() in ("new chat", "quick chat"):
+            new_title = _make_short_chat_title(
+                payload.message.strip(),
+                books_list,
+                book_id=payload.book_id or det_book,
+                intent=intent_preview,
+            )
         conn.execute(
             "UPDATE chat_conversations SET title = ?, book_id = ?, chapter_id = ?, updated_at = ? WHERE id = ?",
             (new_title, payload.book_id, payload.chapter_id, now, conversation_id),
         )
-        books_list = _serialize_book_list(conn, user["id"])
 
     async def event_stream():
         captured_hits: list[dict] = []
@@ -1698,17 +1789,20 @@ async def stream_conversation_message(
 if FRONTEND_DIR.exists():
     css_dir = FRONTEND_DIR / "css"
     js_dir = FRONTEND_DIR / "js"
+    assets_dir = FRONTEND_DIR / "assets"
     if css_dir.exists():
         app.mount("/css", StaticFiles(directory=str(css_dir)), name="css")
     if js_dir.exists():
         app.mount("/js", StaticFiles(directory=str(js_dir)), name="js")
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
 
 @app.middleware("http")
 async def _no_cache_frontend(request, call_next):
     response = await call_next(request)
     path = request.url.path
-    if path == "/" or path.startswith(("/js/", "/css/")):
+    if path == "/" or path.startswith(("/js/", "/css/", "/assets/")):
         response.headers["Cache-Control"] = "no-cache"
     return response
 

@@ -806,3 +806,25 @@ def test_ollama_chat_filter_and_what_about_overview(client: TestClient):
     )
     assert not ans.startswith("stratagems,")
     assert "supreme excellence" in ans
+
+
+def test_short_chat_title_generation(client: TestClient):
+    from backend.app.main import _make_short_chat_title
+
+    headers = _auth_headers(client)
+    books = client.get("/api/books", headers=headers).json()["books"]
+
+    assert _make_short_chat_title("hi", books) == "Quick Chat"
+    assert _make_short_chat_title("how many chapters did i read", books, intent="reading_progress") == "Reading Progress"
+
+    t1 = _make_short_chat_title("can you find a fantasy books for me", books)
+    assert len(t1) <= 26 and "Fantasy" in t1
+
+    t2 = _make_short_chat_title("The art of war what is it", books, book_id="book_art_of_war")
+    assert t2 == "Art of War"
+
+    t3 = _make_short_chat_title("Which books are about Cambodia?\\", books)
+    assert "\\" not in t3 and len(t3) <= 26 and "Cambodia" in t3
+
+    t4 = _make_short_chat_title("Why does Victor abandon his creature?", books)
+    assert len(t4) <= 26 and "Victor" in t4

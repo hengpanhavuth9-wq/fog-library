@@ -118,7 +118,7 @@ async function sendChatMessage(text) {
 
   if (!state.activeConversationId) {
     const created = await api.createConversation({
-      title: msg.slice(0, 54),
+      title: "New chat",
       book_id: state.scopeBookId || null,
       chapter_id: state.scopeChapterId || null,
     });
@@ -166,6 +166,13 @@ async function sendChatMessage(text) {
           assistantMsg.hits = payload.hits || [];
           assistantMsg.trace = payload.trace || {};
           assistantMsg.intent = payload.intent || "book_rag";
+          if (payload.conversation_title) {
+            const c = state.conversations.find((x) => x.id === state.activeConversationId);
+            if (c) {
+              c.title = payload.conversation_title;
+              renderSidebar(handlers);
+            }
+          }
         },
         onMeta(meta) {
           assistantMsg.provider = meta.provider || "Model";
