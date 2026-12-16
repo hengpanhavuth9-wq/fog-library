@@ -28,9 +28,8 @@ __pycache__/
 .mypy_cache/
 *.egg-info/
 
-# Report build intermediates
-report/pages/
-report/report.html
+# Local personal report folder
+report/
 
 # OS & editor files
 .DS_Store
