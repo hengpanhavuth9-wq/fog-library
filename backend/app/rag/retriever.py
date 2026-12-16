@@ -12,7 +12,7 @@ STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "did", "do", "does", "for",
     "from", "had", "has", "have", "he", "her", "hers", "him", "his", "how", "i",
     "in", "into", "is", "it", "its", "me", "my", "of", "on", "or", "our", "she",
-    "that", "the", "their", "them", "they", "this", "to", "was", "were", "what",
+    "that", "the", "their", "them", "these", "they", "this", "those", "to", "was", "were", "what",
     "when", "where", "which", "who", "whom", "why", "will", "with", "you", "your",
     "tell", "about", "book", "chapter", "chapters", "happens", "happen",
 }
@@ -110,6 +110,7 @@ def search_library(
     user_id: str | None,
     query: str,
     book_id: str | None = None,
+    book_ids: list[str] | None = None,
     chapter_id: str | None = None,
     mode: str = "hybrid",
     respect_spoilers: bool = True,
@@ -119,12 +120,21 @@ def search_library(
     normalized_mode = mode if mode in {"hybrid", "semantic", "lexical"} else "hybrid"
     progress_map = get_user_progress_map(conn, user_id)
 
+    effective_book_ids: list[str] | None = None
+    if book_id:
+        effective_book_ids = [book_id]
+    elif book_ids:
+        deduped = list(dict.fromkeys(b for b in book_ids if b))
+        if deduped:
+            effective_book_ids = deduped
+
     # 1. Fetch all chunks in requested scope (before spoiler filter, to compute transparency stats)
     scope_clauses = ["1=1"]
     scope_params: list[object] = []
-    if book_id:
-        scope_clauses.append("ch.book_id = ?")
-        scope_params.append(book_id)
+    if effective_book_ids:
+        marks = ",".join("?" * len(effective_book_ids))
+        scope_clauses.append(f"ch.book_id IN ({marks})")
+        scope_params.extend(effective_book_ids)
     if chapter_id:
         scope_clauses.append("ch.chapter_id = ?")
         scope_params.append(chapter_id)
@@ -170,9 +180,10 @@ def search_library(
     if fts_expr and eligible_ids and normalized_mode in {"hybrid", "lexical"}:
         fts_clauses = ["chunks_fts MATCH ?"]
         fts_params: list[object] = [fts_expr]
-        if book_id:
-            fts_clauses.append("book_id = ?")
-            fts_params.append(book_id)
+        if effective_book_ids:
+            marks = ",".join("?" * len(effective_book_ids))
+            fts_clauses.append(f"book_id IN ({marks})")
+            fts_params.extend(effective_book_ids)
         if chapter_id:
             fts_clauses.append("chapter_id = ?")
             fts_params.append(chapter_id)
@@ -305,12 +316,12 @@ def search_library(
         )
 
     # 5. Book & Chapter matches for direct library navigation
-    matching_books = _find_matching_books(conn, query, query_tokens, book_id)
+    matching_books = _find_matching_books(conn, query, query_tokens, effective_book_ids)
     matching_chapters = _find_matching_chapters(
-        conn, query, query_tokens, progress_map, book_id, chapter_id, respect_spoilers
+        conn, query, query_tokens, progress_map, effective_book_ids, chapter_id, respect_spoilers
     )
     matching_catalog = _find_matching_catalog(
-        conn, query_tokens, progress_map, book_id, respect_spoilers
+        conn, query_tokens, progress_map, effective_book_ids, respect_spoilers
     )
 
     for item in chunk_map_status:
@@ -342,15 +353,16 @@ def _find_matching_books(
     conn: sqlite3.Connection,
     query: str,
     tokens: list[str],
-    book_id: str | None,
+    book_ids: list[str] | None,
 ) -> list[dict]:
     if not query.strip():
         return []
     clauses = ["1=1"]
     params: list[object] = []
-    if book_id:
-        clauses.append("b.id = ?")
-        params.append(book_id)
+    if book_ids:
+        marks = ",".join("?" * len(book_ids))
+        clauses.append(f"b.id IN ({marks})")
+        params.extend(book_ids)
     rows = conn.execute(
         f"""
         SELECT b.id, b.title, b.author, b.genre, b.cover_accent, b.description,
@@ -388,7 +400,7 @@ def _find_matching_chapters(
     query: str,
     tokens: list[str],
     progress_map: dict[str, tuple[int, bool]],
-    book_id: str | None,
+    book_ids: list[str] | None,
     chapter_id: str | None,
     respect_spoilers: bool,
 ) -> list[dict]:
@@ -396,9 +408,10 @@ def _find_matching_chapters(
         return []
     clauses = ["1=1"]
     params: list[object] = []
-    if book_id:
-        clauses.append("c.book_id = ?")
-        params.append(book_id)
+    if book_ids:
+        marks = ",".join("?" * len(book_ids))
+        clauses.append(f"c.book_id IN ({marks})")
+        params.extend(book_ids)
     if chapter_id:
         clauses.append("c.id = ?")
         params.append(chapter_id)
@@ -442,16 +455,17 @@ def _find_matching_catalog(
     conn: sqlite3.Connection,
     tokens: list[str],
     progress_map: dict[str, tuple[int, bool]],
-    book_id: str | None,
+    book_ids: list[str] | None,
     respect_spoilers: bool,
 ) -> list[dict]:
     if not tokens:
         return []
     clauses = ["1=1"]
     params: list[object] = []
-    if book_id:
-        clauses.append("ce.book_id = ?")
-        params.append(book_id)
+    if book_ids:
+        marks = ",".join("?" * len(book_ids))
+        clauses.append(f"ce.book_id IN ({marks})")
+        params.extend(book_ids)
     rows = conn.execute(
         f"""
         SELECT ce.*, b.title AS book_title
@@ -461,16 +475,26 @@ def _find_matching_catalog(
         """,
         params,
     ).fetchall()
+    is_scoped = bool(book_ids)
+    generic_catalog_tokens = {
+        "main", "character", "characters", "protagonist", "protagonists",
+        "person", "hero", "who", "what", "concept", "term", "role",
+    }
+    search_tokens = tokens if is_scoped else [t for t in tokens if t not in generic_catalog_tokens]
+    if not search_tokens:
+        return []
     matched = []
     for r in rows:
         cur_chap, shield_on = progress_map.get(r["book_id"], (999999, True))
         if respect_spoilers and shield_on and r["unlock_chapter"] > cur_chap:
             continue
-        hay = f"{r['title']} {r['description']} {r['keywords']} {r['entry_type']}".lower()
+        content_hay = f"{r['title']} {r['description']} {r['keywords']}".lower()
+        # Unscoped searches must match specific character/concept/faction names, never generic entry_type
+        full_hay = f"{content_hay} {r['entry_type']}".lower() if is_scoped else content_hay
         score = sum(
             (3 if t in r["title"].lower() else 1)
-            for t in tokens
-            if t in hay
+            for t in search_tokens
+            if t in full_hay
         )
         if score > 0:
             matched.append(

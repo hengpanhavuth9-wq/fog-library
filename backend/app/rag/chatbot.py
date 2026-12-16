@@ -56,12 +56,34 @@ DISCOVERY_PATTERNS = re.compile(
 
 BOOK_FACT_CUES = re.compile(
     r"\b("
-    r"chapter|ch\.|who is|who was|what happens|what happened|why did|how did|"
-    r"explain|summarize|summary|quote|character|ending|formula|sequence|"
-    r"potion|bm25|rrf|attention|sharpe|morlock|eloi|darcy|wickham|adler|dorian"
+    r"chapter|ch\.|who is|who was|who are|what happens|what happened|why did|how did|"
+    r"explain|summarize|summary|quote|character|characters|protagonist|protagonists|"
+    r"ending|formula|sequence|potion|bm25|rrf|attention|sharpe|morlock|eloi|darcy|wickham|adler|dorian"
     r")\b",
     re.IGNORECASE,
 )
+
+FOLLOWUP_REF_PATTERNS = re.compile(
+    r"\b("
+    r"these|those|them|they|their|this book|that book|both|all of them|each of them|"
+    r"each one|which one|the first|the second|the third|main characters?|protagonists?|compare"
+    r")\b",
+    re.IGNORECASE,
+)
+
+GENRE_KEYWORD_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "fantasy": ("fantasy", "magic", "magical", "wonderland", "oz", "neverland", "fairy", "jungle", "ghost", "supernatural", "myth", "legend", "adventure", "mystery"),
+    "scifi": ("science fiction", "sci-fi", "time", "future", "space", "mars", "submarine", "scientific", "voyage"),
+    "sci": ("science fiction", "sci-fi", "time", "future", "space", "scientific"),
+    "mystery": ("mystery", "detective", "sherlock", "holmes", "murder", "crime", "poirot", "clue"),
+    "horror": ("horror", "gothic", "vampire", "dracula", "frankenstein", "monster", "supernatural", "terror"),
+    "romance": ("romance", "love", "pride", "marriage", "eyre", "prejudice", "bronte", "austen"),
+    "philosophy": ("philosophy", "stoic", "ethics", "republic", "meditations", "prince", "political", "wisdom"),
+    "history": ("history", "historical", "cambodia", "angkor", "indochina", "siam", "travel", "war", "biography"),
+    "cambodia": ("cambodia", "khmer", "angkor", "indochina", "siam", "mekong"),
+    "adventure": ("adventure", "island", "pirate", "treasure", "jungle", "voyage", "odyssey", "sea"),
+    "classic": ("classic", "literature", "novel", "victorian"),
+}
 
 BOOK_ALIASES: list[tuple[str, str]] = [
     ("lord of the mysteries", "book_lotm_v1"),
@@ -88,6 +110,114 @@ BOOK_ALIASES: list[tuple[str, str]] = [
     ("quantitative thinking", "book_quant_finance"),
     ("financial markets", "book_quant_finance"),
 ]
+
+
+def _title_variants(title: str) -> list[str]:
+    t = re.sub(r"\s+", " ", (title or "").lower()).strip()
+    if not t:
+        return []
+    variants = [t]
+    no_brackets = re.sub(r"\s*[\[\(].*?[\]\)]", "", t).strip()
+    if no_brackets and no_brackets != t:
+        variants.append(no_brackets)
+    head = re.split(r"\s*[:;]\s*", no_brackets or t, maxsplit=1)[0].strip()
+    if head and head not in variants:
+        variants.append(head)
+    for base in list(variants):
+        no_art = re.sub(r"^(?:the|a|an)\s+", "", base).strip()
+        if no_art and no_art not in variants:
+            variants.append(no_art)
+    return variants
+
+
+def _extract_books_from_text(text: str, books: list[dict]) -> list[dict]:
+    """Return real library books mentioned in text, ordered by first appearance."""
+    low = (text or "").lower()
+    if not low.strip():
+        return []
+
+    found: dict[str, tuple[int, dict]] = {}
+    for b in books:
+        title_l = re.sub(r"\s+", " ", (b.get("title") or "").lower()).strip()
+        for cand in _title_variants(title_l):
+            if cand != title_l and len(cand) < 5:
+                continue
+            m = re.search(rf"(?<![a-z0-9]){re.escape(cand)}(?![a-z0-9])", low)
+            if m:
+                prev = found.get(b["id"])
+                if prev is None or m.start() < prev[0]:
+                    found[b["id"]] = (m.start(), b)
+
+    by_id = {b["id"]: b for b in books}
+    for alias, bid in BOOK_ALIASES:
+        if bid in by_id and bid not in found:
+            m = re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", low)
+            if m:
+                found[bid] = (m.start(), by_id[bid])
+
+    ordered = sorted(found.values(), key=lambda pair: pair[0])
+    return [b for _, b in ordered]
+
+
+def _resolve_referenced_books(
+    user_message: str,
+    history: list[dict],
+    books: list[dict],
+    active_book_id: str | None,
+) -> list[dict]:
+    """Resolve explicit book titles OR pronoun follow-ups ('these', 'those') from recent chat turns."""
+    if active_book_id:
+        match = next((b for b in books if b["id"] == active_book_id), None)
+        return [match] if match else []
+
+    direct = _extract_books_from_text(user_message, books)
+    if direct:
+        return direct[:6]
+
+    low = (user_message or "").lower()
+    is_followup = bool(FOLLOWUP_REF_PATTERNS.search(low)) or (
+        len(low.split()) <= 10 and bool(BOOK_FACT_CUES.search(low))
+    )
+    if is_followup and history:
+        for turn in reversed(history[-6:]):
+            content = (turn.get("content") or "").strip()
+            if not content:
+                continue
+            refs = _extract_books_from_text(content, books)
+            if refs:
+                return refs[:6]
+    return []
+
+
+def _find_discovery_shelf_matches(user_message: str, books: list[dict], limit: int = 8) -> list[dict]:
+    """Rank real books in the library matching the user's discovery mood/genre keywords."""
+    raw_tokens = re.findall(r"[a-z0-9]+", (user_message or "").lower())
+    expanded: set[str] = {t for t in raw_tokens if len(t) >= 3}
+    for tok in list(expanded):
+        if tok in GENRE_KEYWORD_SYNONYMS:
+            expanded.update(GENRE_KEYWORD_SYNONYMS[tok])
+
+    scored: list[tuple[int, dict]] = []
+    for b in books:
+        title_l = (b.get("title") or "").lower()
+        genre_l = (b.get("genre") or "").lower()
+        desc_l = (b.get("description") or "").lower()
+        auth_l = (b.get("author") or "").lower()
+        score = 0
+        for kw in expanded:
+            if kw in genre_l:
+                score += 4
+            if kw in title_l:
+                score += 4
+            if kw in desc_l or kw in auth_l:
+                score += 2
+        if score > 0:
+            scored.append((score, b))
+
+    scored.sort(key=lambda item: (item[0], item[1].get("chapter_count", 0)), reverse=True)
+    if scored:
+        return [b for _, b in scored[:limit]]
+    return books[:limit]
 
 
 def _detect_book_in_message(low: str, books: list[dict], active_book_id: str | None) -> str | None:
@@ -141,12 +271,9 @@ def classify_user_intent(
 def _format_bookshelf_inventory(books: list[dict]) -> str:
     lines = []
     for b in books[:80]:
-        blurb = re.sub(r"\s+", " ", (b.get("description") or "").strip())
-        if len(blurb) > 150:
-            blurb = blurb[:147].rstrip() + "..."
         lines.append(
             f"- {b['title']} by {b['author']} ({b['genre']}, {b['chapter_count']} ch., "
-            f"bookmark Ch. {b['current_chapter']}/{b['chapter_count']}): {blurb}"
+            f"bookmark Ch. {b['current_chapter']}/{b['chapter_count']})"
         )
     return "\n".join(lines)
 
@@ -210,6 +337,8 @@ def build_transformer_chat_messages(
     scope_label: str,
     progress_summary: dict | None = None,
     target_book: dict | None = None,
+    referenced_books: list[dict] | None = None,
+    discovery_matches: list[dict] | None = None,
 ) -> list[dict[str, str]]:
     inventory = _format_bookshelf_inventory(books)
 
@@ -231,12 +360,28 @@ def build_transformer_chat_messages(
             )
         evidence_sections.append("\n".join(lines))
 
-    if target_book is not None:
+    if discovery_matches:
+        pick_lines = []
+        for b in discovery_matches:
+            blurb = re.sub(r"\s+", " ", (b.get("description") or b.get("subtitle") or "").strip())[:220]
+            pick_lines.append(f"- {b['title']} by {b['author']} ({b['genre']}, {b['chapter_count']} ch.): {blurb}")
         evidence_sections.append(
-            f"BOOK STAGE-0 BACK-COVER METADATA (ALWAYS SPOILER-SAFE):\n"
-            f"Title: {target_book['title']} by {target_book['author']}\n"
-            f"Genre: {target_book['genre']} ({target_book['chapter_count']} chapters; reader bookmark: Ch. {target_book['current_chapter']})\n"
-            f"Synopsis: {target_book.get('description') or target_book.get('subtitle') or 'No synopsis available.'}"
+            "MATCHING BOOKS AVAILABLE IN THIS LIBRARY (RECOMMEND STRICTLY FROM THIS LIST OR LIBRARY BOOKSHELF):\n"
+            + "\n".join(pick_lines)
+        )
+
+    focus_books = referenced_books if referenced_books else ([target_book] if target_book is not None else [])
+    if focus_books and intent != "chat_discovery":
+        ref_lines = []
+        for b in focus_books:
+            syn = re.sub(r"\s+", " ", (b.get("description") or b.get("subtitle") or "No synopsis available.").strip())
+            ref_lines.append(
+                f"- {b['title']} by {b['author']} ({b['genre']}, {b['chapter_count']} chapters; "
+                f"bookmark: Ch. {b['current_chapter']}/{b['chapter_count']})\n  Stage-0 Synopsis: {syn}"
+            )
+        evidence_sections.append(
+            "BOOKS CURRENTLY BEING DISCUSSED (ANSWER STRICTLY ABOUT THESE BOOKS ONLY):\n"
+            + "\n".join(ref_lines)
         )
 
     for h in hits:
@@ -245,22 +390,24 @@ def build_transformer_chat_messages(
         )
     if catalog_hits:
         cat_text = "\n".join(
-            f"- {c['code']} ({c['entry_type']}, unlocks Ch. {c['unlock_chapter']}): {c['title']} — {c['description']}"
-            for c in catalog_hits[:4]
+            f"- {c.get('book_title', '')} · {c['code']} ({c['entry_type']}, unlocks Ch. {c['unlock_chapter']}): {c['title']} — {c['description']}"
+            for c in catalog_hits[:6]
         )
         evidence_sections.append("UNLOCKED CATALOG NOTES:\n" + cat_text)
 
     system_prompt = (
         "You are The Fog Librarian, a warm, perceptive AI reading assistant powered by a Transformer language model. "
         "Your job is two-fold:\n"
-        "1. Understand the reader's needs, reading progress, mood, or book-overview questions naturally—using Stage 0 back-cover synopses even when a book is at Chapter 0.\n"
-        "2. Answer book and chapter plot/content questions strictly from the UNLOCKED EVIDENCE PASSAGES below.\n\n"
-        "CRITICAL SPOILER-SAFETY RULES:\n"
+        "1. Understand the reader's needs, reading progress, mood, or book-overview questions naturally—using Stage 0 synopses and real books on the bookshelf.\n"
+        "2. Answer book and chapter plot/content questions strictly from the UNLOCKED EVIDENCE PASSAGES and BOOKS CURRENTLY BEING DISCUSSED below.\n\n"
+        "CRITICAL GROUNDING & ANTI-HALLUCINATION RULES:\n"
+        "- ONLY recommend, list, or cite books that appear verbatim in LIBRARY BOOKSHELF below. NEVER invent or pad recommendations with outside books (e.g., Narnia, Lord of the Rings, Harry Potter) if they are not in LIBRARY BOOKSHELF.\n"
+        "- When BOOKS CURRENTLY BEING DISCUSSED is provided, answer STRICTLY about ONLY those books—NEVER bring in characters, plot details, or titles from other unrelated books in the library.\n"
         "- NEVER reveal or hint at plot events past the user's current bookmark.\n"
-        "- If evidence passages do not contain the answer (or chapters are held back by the Spoiler Shield), state clearly that it is not in what they have unlocked yet.\n"
+        "- If unlocked passages do not name a detail (or chapters are held back by Spoiler Shield), say so honestly instead of guessing from another book.\n"
         "- Cite unlocked evidence inline using exact tags like [C1] or [C2] immediately after supported claims.\n"
         f"- Always reply in {language}. Keep replies clear, engaging, and concise.\n\n"
-        f"LIBRARY BOOKSHELF:\n{inventory}"
+        f"LIBRARY BOOKSHELF ({len(books)} books):\n{inventory}"
     )
 
     messages: list[dict[str, str]] = [{"role": "system", "content": system_prompt}]
@@ -294,6 +441,8 @@ def synthesize_offline_chat_reply(
     scope_label: str,
     progress_summary: dict | None = None,
     target_book: dict | None = None,
+    referenced_books: list[dict] | None = None,
+    discovery_matches: list[dict] | None = None,
 ) -> str:
     if intent == "reading_progress":
         ps = progress_summary or {"books_started": 0, "total_chapters_read": 0, "entries": []}
@@ -338,17 +487,7 @@ def synthesize_offline_chat_reply(
         )
 
     if intent == "chat_discovery":
-        low = user_message.lower()
-        matched = [
-            b
-            for b in books
-            if any(
-                kw in f"{b['title']} {b['genre']} {b['description']}".lower()
-                for kw in re.findall(r"[a-z0-9]+", low)
-                if len(kw) >= 3
-            )
-        ]
-        picks = matched[:4] if matched else books[:4]
+        picks = discovery_matches if discovery_matches else _find_discovery_shelf_matches(user_message, books, limit=5)
         if language == "Khmer":
             lines = "\n".join(f"- **{b['title']}** ({b['genre']}, {b['chapter_count']} ជំពូក)" for b in picks)
             return (
@@ -367,6 +506,15 @@ def synthesize_offline_chat_reply(
         )
 
     res = search_result or {"hits": [], "trace": {"held_back_chunks": 0, "unlocked_chunks": 0}}
+    if not res["hits"] and referenced_books:
+        bullets = "\n".join(
+            f"- **{b['title']}** by {b['author']}: {(b.get('description') or b.get('subtitle') or 'No synopsis available.').strip()}"
+            for b in referenced_books
+        )
+        return (
+            f"Based on the books we were discussing ({scope_label}), here is what is available in their spoiler-safe synopses:\n\n"
+            f"{bullets}"
+        )
     return synthesize_extractive_answer(
         query=user_message,
         hits=res["hits"],
@@ -404,10 +552,19 @@ async def stream_chat_turn(
     """Run intent detection + Spoiler-Safe RAG + Transformer streaming response."""
     t0 = time.perf_counter()
     intent, detected_book = classify_user_intent(user_message, books, book_id)
+    referenced_books = _resolve_referenced_books(user_message, history, books, book_id)
+    if not detected_book and len(referenced_books) == 1:
+        detected_book = referenced_books[0]["id"]
 
     progress_summary = None
     target_book = next((b for b in books if b["id"] == (book_id or detected_book)), None)
     search_res: dict | None = None
+    discovery_matches: list[dict] = []
+    effective_scope_label = scope_label
+    if not book_id and referenced_books and intent != "chat_discovery":
+        effective_scope_label = ", ".join(b["title"] for b in referenced_books[:4]) + (
+            "…" if len(referenced_books) > 4 else ""
+        )
 
     if intent == "reading_progress":
         progress_summary = _fetch_reading_progress_summary(conn, user_id, books)
@@ -423,33 +580,52 @@ async def stream_chat_turn(
                 respect_spoilers=True,
                 top_k=min(3, top_k),
             )
+    elif intent == "chat_discovery":
+        discovery_matches = _find_discovery_shelf_matches(user_message, books, limit=8)
     elif intent == "book_rag" or book_id or chapter_id:
-        retrieval_book_id = book_id if book_id else detected_book
+        retrieval_book_id = book_id if book_id else (referenced_books[0]["id"] if len(referenced_books) == 1 else None)
+        retrieval_book_ids = (
+            [b["id"] for b in referenced_books]
+            if (not book_id and len(referenced_books) > 1)
+            else None
+        )
         search_res = search_library(
             conn=conn,
             user_id=user_id,
             query=user_message,
             book_id=retrieval_book_id,
+            book_ids=retrieval_book_ids,
             chapter_id=chapter_id if book_id else None,
             mode=mode,
             respect_spoilers=True,
             top_k=top_k,
         )
-    else:
-        search_res = search_library(
-            conn=conn,
-            user_id=user_id,
-            query=user_message,
-            book_id=None,
-            chapter_id=None,
-            mode=mode,
-            respect_spoilers=True,
-            top_k=min(3, top_k),
-        )
+        # Ensure multi-book follow-ups don't get dominated by a single large book in combined ranking
+        if retrieval_book_ids and search_res:
+            present_bids = {h["book_id"] for h in search_res["hits"]}
+            extra_hits: list[dict] = []
+            for rb in referenced_books:
+                if rb["id"] not in present_bids and (rb["current_chapter"] > 0 or not rb["spoiler_shield_enabled"]):
+                    sub = search_library(
+                        conn=conn,
+                        user_id=user_id,
+                        query=user_message,
+                        book_id=rb["id"],
+                        mode=mode,
+                        respect_spoilers=True,
+                        top_k=1,
+                    )
+                    if sub["hits"]:
+                        extra_hits.append(sub["hits"][0])
+            if extra_hits:
+                combined = list(search_res["hits"][: max(1, top_k - len(extra_hits))]) + extra_hits
+                for idx, h in enumerate(combined[:top_k], start=1):
+                    h["citation"] = f"C{idx}"
+                search_res["hits"] = combined[:top_k]
 
     yield "trace", {
         "intent": intent,
-        "scope_label": scope_label,
+        "scope_label": effective_scope_label,
         "hits": search_res["hits"] if search_res else [],
         "matching_books": search_res["matching_books"] if search_res else [],
         "matching_chapters": search_res["matching_chapters"] if search_res else [],
@@ -472,9 +648,11 @@ async def stream_chat_turn(
         search_result=search_res,
         intent=intent,
         language=language,
-        scope_label=scope_label,
+        scope_label=effective_scope_label,
         progress_summary=progress_summary,
         target_book=target_book,
+        referenced_books=referenced_books,
+        discovery_matches=discovery_matches,
     )
 
     if provider == "ollama" and model:
@@ -533,9 +711,11 @@ async def stream_chat_turn(
             search_result=search_res,
             intent=intent,
             language=language,
-            scope_label=scope_label,
+            scope_label=effective_scope_label,
             progress_summary=progress_summary,
             target_book=target_book,
+            referenced_books=referenced_books,
+            discovery_matches=discovery_matches,
         )
 
     yield "meta", {

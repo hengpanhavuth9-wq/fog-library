@@ -580,3 +580,96 @@ def test_manual_chapter_image_upload_and_delete(client: TestClient):
     assert client.get(img_info["image_url"]).status_code == 404
     chap_after = client.get("/api/books/book_art_of_war/chapters/book_art_of_war_ch1", headers=headers).json()["chapter"]
     assert all(im["id"] != img_info["id"] for im in chap_after["images"])
+
+
+def test_followup_pronoun_scoping_no_unrelated_books(client: TestClient):
+    from backend.app.rag.chatbot import (
+        _resolve_referenced_books,
+        build_transformer_chat_messages,
+        classify_user_intent,
+    )
+    from backend.app.rag.retriever import search_library
+
+    headers = _auth_headers(client)
+    books = client.get("/api/books", headers=headers).json()["books"]
+
+    # Simulate an assistant reply recommending Frankenstein and The Time Machine (plus an outside book)
+    prior_reply = (
+        "Here are some speculative picks:\n"
+        "1. Frankenstein by Mary Shelley\n"
+        "2. The Time Machine by H. G. Wells\n"
+        "3. The Chronicles of Narnia by C. S. Lewis\n"
+    )
+    history = [
+        {"role": "user", "content": "recommend me a speculative book"},
+        {"role": "assistant", "content": prior_reply},
+    ]
+
+    refs = _resolve_referenced_books("who are these main character?", history, books, None)
+    ref_ids = [b["id"] for b in refs]
+    assert ref_ids == ["book_frankenstein", "book_time_machine"]
+
+    intent, _ = classify_user_intent("who are these main character?", books, None)
+    assert intent == "book_rag"
+
+    # Multi-book search must NEVER return passages or catalog entries from unrelated books (LotM, Pride, etc.)
+    with db.db_session() as conn:
+        res = search_library(
+            conn=conn,
+            user_id=None,
+            query="who are these main character?",
+            book_ids=ref_ids,
+            top_k=6,
+        )
+    for hit in res["hits"]:
+        assert hit["book_id"] in ref_ids
+    for cat in res["matching_catalog"]:
+        assert cat["book_id"] in ref_ids
+
+    msgs = build_transformer_chat_messages(
+        user_message="who are these main character?",
+        history=history,
+        books=books,
+        search_result=res,
+        intent=intent,
+        language="English",
+        scope_label="Frankenstein, The Time Machine",
+        referenced_books=refs,
+    )
+    assert "BOOKS CURRENTLY BEING DISCUSSED (ANSWER STRICTLY ABOUT THESE BOOKS ONLY)" in msgs[-1]["content"]
+    assert "ONLY recommend, list, or cite books that appear verbatim in LIBRARY BOOKSHELF" in msgs[0]["content"]
+
+
+def test_discovery_grounding_and_catalog_no_false_character_match(client: TestClient):
+    import json
+    from backend.app.rag.chatbot import classify_user_intent
+    from backend.app.rag.retriever import search_library
+
+    headers = _auth_headers(client)
+    books = client.get("/api/books", headers=headers).json()["books"]
+
+    intent, det = classify_user_intent("recommend me a fantasy book", books, None)
+    assert intent == "chat_discovery"
+    assert det is None
+
+    # Unscoped query containing generic word "character" must NOT match entry_type='character' from LotM/Pride
+    with db.db_session() as conn:
+        unscoped = search_library(conn=conn, user_id=None, query="who are these main character?", book_id=None, top_k=4)
+    assert unscoped["matching_catalog"] == []
+
+    # Streaming discovery chat should return zero RAG hits/catalog notes and stay strictly in library
+    conv_id = client.post("/api/chat/conversations", json={"title": "Fantasy"}, headers=headers).json()["conversation"]["id"]
+    with client.stream(
+        "POST",
+        f"/api/chat/conversations/{conv_id}/messages/stream",
+        json={"message": "recommend me a fantasy book", "provider": "extractive"},
+        headers=headers,
+    ) as r:
+        assert r.status_code == 200
+        raw_sse = "".join(r.iter_text())
+    assert '"intent": "chat_discovery"' in raw_sse
+    # Trace event must have empty hits and empty matching_catalog during discovery
+    trace_line = next(ln for ln in raw_sse.splitlines() if ln.startswith("data:") and '"matching_catalog"' in ln)
+    trace_data = json.loads(trace_line[5:].strip())
+    assert trace_data["hits"] == []
+    assert trace_data["matching_catalog"] == []
