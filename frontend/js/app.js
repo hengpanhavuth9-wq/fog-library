@@ -343,6 +343,13 @@ const handlers = {
     await openBookAtChapter(bookId, state.readerChapterData?.id || null, false);
   },
 
+  async onDeleteChapterImage(bookId, chapterId, imageId) {
+    if (!confirm("Remove this picture from the chapter?")) return;
+    await api.deleteChapterImage(bookId, chapterId, imageId);
+    await refreshLibraryData();
+    await openBookAtChapter(bookId, chapterId, false);
+  },
+
   async onQuickOpenBook(bookId) {
     $("quickSearchModal").close();
     await handlers.onOpenBook(bookId);
@@ -597,6 +604,39 @@ function bindEvents() {
     $("addChapterForm").reset();
     $("addChapterModal").showModal();
   };
+  $("readerAddImgBtn").onclick = () => {
+    if (!state.readerChapterData) return;
+    $("addImgErr").textContent = "";
+    $("addImageForm").reset();
+    $("addImageModal").showModal();
+  };
+  $("addImageForm").onsubmit = async (e) => {
+    e.preventDefault();
+    if (!state.readerChapterData) return;
+    const file = $("newImgFile").files?.[0];
+    if (!file) return;
+    const bookId = state.readerChapterData.book_id;
+    const chapterId = state.readerChapterData.id;
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("caption", $("newImgCaption").value.trim());
+    fd.append("placement_ratio", $("newImgPlacement").value || "1.0");
+    $("addImgSubmitBtn").disabled = true;
+    $("addImgErr").textContent = "";
+    try {
+      await api.uploadChapterImage(bookId, chapterId, fd);
+      $("addImageModal").close();
+      await refreshLibraryData();
+      await openBookAtChapter(bookId, chapterId, false);
+    } catch (err) {
+      $("addImgErr").textContent = err.message;
+    } finally {
+      $("addImgSubmitBtn").disabled = false;
+    }
+  };
+  $("imageLightboxModal").addEventListener("click", (e) => {
+    if (e.target === $("imageLightboxModal")) $("imageLightboxModal").close();
+  });
   $("fontDecBtn").onclick = () => {
     state.readerFontSize = Math.max(14, state.readerFontSize - 1);
     localStorage.setItem("fog_reader_size", String(state.readerFontSize));

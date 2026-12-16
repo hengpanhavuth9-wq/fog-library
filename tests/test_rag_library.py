@@ -447,3 +447,136 @@ def test_unread_starts_at_ch1_and_progress_intents(client: TestClient):
         assert "book_overview" in sse_over
         assert "Arthur Conan Doyle" in sse_over
         assert "Ch. 0 / 6" in sse_over
+
+
+def _make_sample_image_bytes(fmt: str = "PNG", color: tuple[int, int, int] = (140, 31, 51)) -> bytes:
+    import io
+    from PIL import Image
+
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), color=color).save(buf, format=fmt)
+    return buf.getvalue()
+
+
+def _make_illustrated_pdf_bytes() -> bytes:
+    """Build a valid 2-page PDF containing readable chapter text and embedded JPEG images."""
+    jpg1 = _make_sample_image_bytes("JPEG", (140, 31, 51))
+    jpg2 = _make_sample_image_bytes("JPEG", (31, 78, 121))
+
+    objs: list[bytes] = []
+    # 1: Catalog, 2: Pages, 3: Font
+    objs.append(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    objs.append(b"2 0 obj\n<< /Type /Pages /Kids [4 0 R 7 0 R] /Count 2 >>\nendobj\n")
+    objs.append(b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+
+    # Page 1 (objs 4, 5, 6)
+    c1 = b"BT /F1 12 Tf 72 720 Td (Chapter 1: Illustrated Arrival) Tj 0 -20 Td (A lantern lit the quiet stone corridor.) Tj ET q 64 0 0 64 72 600 cm /Im1 Do Q"
+    objs.append(b"4 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> /XObject << /Im1 6 0 R >> >> /Contents 5 0 R >>\nendobj\n")
+    objs.append(f"5 0 obj\n<< /Length {len(c1)} >>\nstream\n".encode("ascii") + c1 + b"\nendstream\nendobj\n")
+    objs.append(
+        f"6 0 obj\n<< /Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {len(jpg1)} >>\nstream\n".encode("ascii")
+        + jpg1
+        + b"\nendstream\nendobj\n"
+    )
+
+    # Page 2 (objs 7, 8, 9)
+    c2 = b"BT /F1 12 Tf 72 720 Td (Chapter 2: Locked Vault) Tj 0 -20 Td (The secret vault contained a crimson chart.) Tj ET q 64 0 0 64 72 600 cm /Im2 Do Q"
+    objs.append(b"7 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> /XObject << /Im2 9 0 R >> >> /Contents 8 0 R >>\nendobj\n")
+    objs.append(f"8 0 obj\n<< /Length {len(c2)} >>\nstream\n".encode("ascii") + c2 + b"\nendstream\nendobj\n")
+    objs.append(
+        f"9 0 obj\n<< /Type /XObject /Subtype /Image /Width 64 /Height 64 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {len(jpg2)} >>\nstream\n".encode("ascii")
+        + jpg2
+        + b"\nendstream\nendobj\n"
+    )
+
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objs:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii"))
+    return bytes(out)
+
+
+def test_pdf_image_extraction_and_spoiler_shield(client: TestClient):
+    headers = _auth_headers(client)
+    pdf_bytes = _make_illustrated_pdf_bytes()
+    up = client.post(
+        "/api/books/upload",
+        data={"title": "Illustrated PDF Test", "author": "Test Author", "genre": "Mystery"},
+        files={"file": ("illustrated.pdf", pdf_bytes, "application/pdf")},
+        headers=headers,
+    )
+    assert up.status_code == 201
+    up_data = up.json()
+    book_id = up_data["book_id"]
+    assert up_data["chapters_created"] == 2
+    assert up_data["images_extracted"] == 2
+
+    detail = client.get(f"/api/books/{book_id}", headers=headers).json()
+    assert detail["book"]["image_count"] == 2
+    assert detail["book"]["cover_url"].startswith(f"/media/{book_id}/")
+    ch1 = detail["chapters"][0]
+    ch2 = detail["chapters"][1]
+
+    # Chapter 1 is readable and returns its extracted picture + serves 200 over /media/
+    res1 = client.get(f"/api/books/{book_id}/chapters/{ch1['id']}", headers=headers)
+    assert res1.status_code == 200
+    chap1_data = res1.json()["chapter"]
+    assert len(chap1_data["images"]) == 1
+    media_url = chap1_data["images"][0]["image_url"]
+    assert media_url.startswith(f"/media/{book_id}/")
+    media_resp = client.get(media_url)
+    assert media_resp.status_code == 200
+    assert media_resp.content[:3] == b"\xff\xd8\xff"
+
+    # Enable Spoiler Shield at Chapter 1 -> Chapter 2 content AND images must be hidden
+    client.put(
+        f"/api/books/{book_id}/progress",
+        json={"current_chapter": 1, "spoiler_shield_enabled": True},
+        headers=headers,
+    )
+    res2_locked = client.get(f"/api/books/{book_id}/chapters/{ch2['id']}", headers=headers)
+    assert res2_locked.status_code == 200
+    chap2_locked = res2_locked.json()["chapter"]
+    assert chap2_locked["locked"] is True
+    assert chap2_locked["content"] == ""
+    assert chap2_locked["images"] == []
+
+
+def test_manual_chapter_image_upload_and_delete(client: TestClient):
+    headers = _auth_headers(client)
+    png_bytes = _make_sample_image_bytes("PNG", (47, 93, 80))
+
+    up_img = client.post(
+        "/api/books/book_art_of_war/chapters/book_art_of_war_ch1/images",
+        data={"caption": "Tactical disposition diagram", "placement_ratio": "0.5"},
+        files={"file": ("diagram.png", png_bytes, "image/png")},
+        headers=headers,
+    )
+    assert up_img.status_code == 201
+    img_info = up_img.json()["image"]
+    assert img_info["caption"] == "Tactical disposition diagram"
+    assert img_info["image_url"].startswith("/media/book_art_of_war/")
+
+    # Picture appears in chapter reader response and serves bytes cleanly
+    media_resp = client.get(img_info["image_url"])
+    assert media_resp.status_code == 200
+    assert media_resp.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+    chap_resp = client.get("/api/books/book_art_of_war/chapters/book_art_of_war_ch1", headers=headers).json()["chapter"]
+    assert any(im["id"] == img_info["id"] for im in chap_resp["images"])
+
+    # Delete picture and verify cleanup
+    del_resp = client.delete(
+        f"/api/books/book_art_of_war/chapters/book_art_of_war_ch1/images/{img_info['id']}",
+        headers=headers,
+    )
+    assert del_resp.status_code == 200
+    assert client.get(img_info["image_url"]).status_code == 404
+    chap_after = client.get("/api/books/book_art_of_war/chapters/book_art_of_war_ch1", headers=headers).json()["chapter"]
+    assert all(im["id"] != img_info["id"] for im in chap_after["images"])

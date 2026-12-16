@@ -102,6 +102,15 @@ export const api = {
     request(`/api/books/${encodeURIComponent(bookId)}/chapters/${encodeURIComponent(chapterId)}?peek=${peek ? "true" : "false"}`),
   addChapter: (bookId, payload) =>
     request(`/api/books/${encodeURIComponent(bookId)}/chapters`, { method: "POST", body: JSON.stringify(payload) }),
+  uploadChapterImage: (bookId, chapterId, formData) =>
+    request(`/api/books/${encodeURIComponent(bookId)}/chapters/${encodeURIComponent(chapterId)}/images`, {
+      method: "POST",
+      body: formData,
+    }),
+  deleteChapterImage: (bookId, chapterId, imageId) =>
+    request(`/api/books/${encodeURIComponent(bookId)}/chapters/${encodeURIComponent(chapterId)}/images/${encodeURIComponent(imageId)}`, {
+      method: "DELETE",
+    }),
 
   updateProgress: (bookId, currentChapter, spoilerShieldEnabled) =>
     request(`/api/books/${encodeURIComponent(bookId)}/progress`, {

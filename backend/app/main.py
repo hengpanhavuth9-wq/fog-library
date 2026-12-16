@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
 import sqlite3
 import time
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, UploadFile
@@ -16,6 +18,7 @@ from fastapi.staticfiles import StaticFiles
 import httpx
 from pydantic import BaseModel, Field
 
+from . import config
 from .auth import (
     create_guest_session,
     extract_bearer_token,
@@ -26,8 +29,9 @@ from .auth import (
 )
 from .config import settings, FRONTEND_DIR, DATA_DIR
 from .db import db_session, init_db
+from .gutenberg_images import import_illustrations_for_book
 from .rag.chatbot import stream_chat_turn
-from .rag.chunker import extract_text_from_file, make_summary, split_into_chapters
+from .rag.chunker import detect_image_ext, extract_file_with_images, make_summary, split_into_chapters
 from .rag.embeddings import embedding_engine
 from .rag.generator import detect_ollama, generate_answer, stream_answer
 from .rag.retriever import get_user_progress_map, search_library
@@ -178,6 +182,12 @@ def _scope_label(conn: sqlite3.Connection, book_id: str | None, chapter_id: str 
     return "Entire Library"
 
 
+def _get_media_dir() -> Path:
+    media_dir = Path(config.settings.db_path).parent / "media"
+    media_dir.mkdir(parents=True, exist_ok=True)
+    return media_dir
+
+
 def _serialize_book_list(conn: sqlite3.Connection, user_id: str | None) -> list[dict]:
     progress_map = get_user_progress_map(conn, user_id)
     rows = conn.execute(
@@ -185,7 +195,8 @@ def _serialize_book_list(conn: sqlite3.Connection, user_id: str | None) -> list[
         SELECT b.*,
                COUNT(DISTINCT c.id) AS chapter_count,
                COALESCE(SUM(c.word_count), 0) AS word_count,
-               (SELECT COUNT(*) FROM chunks ch WHERE ch.book_id = b.id) AS chunk_count
+               (SELECT COUNT(*) FROM chunks ch WHERE ch.book_id = b.id) AS chunk_count,
+               (SELECT COUNT(*) FROM chapter_images ci WHERE ci.book_id = b.id) AS image_count
         FROM books b
         LEFT JOIN chapters c ON c.book_id = b.id
         GROUP BY b.id
@@ -211,6 +222,7 @@ def _serialize_book_list(conn: sqlite3.Connection, user_id: str | None) -> list[
                 "has_pathway": bool(r["has_pathway"]),
                 "chapter_count": chap_count,
                 "chunk_count": int(r["chunk_count"]),
+                "image_count": int(r["image_count"]),
                 "word_count": int(r["word_count"]),
                 "current_chapter": min(cur_chap, chap_count),
                 "spoiler_shield_enabled": shield_on,
@@ -310,7 +322,8 @@ def get_book(
     chapters = conn.execute(
         """
         SELECT c.id, c.book_id, c.chapter_number, c.title, c.summary, c.word_count, c.created_at,
-               (SELECT COUNT(*) FROM chunks ch WHERE ch.chapter_id = c.id) AS chunk_count
+               (SELECT COUNT(*) FROM chunks ch WHERE ch.chapter_id = c.id) AS chunk_count,
+               (SELECT COUNT(*) FROM chapter_images ci WHERE ci.chapter_id = c.id) AS image_count
         FROM chapters c
         WHERE c.book_id = ?
         ORDER BY c.chapter_number ASC
@@ -376,6 +389,7 @@ def get_book(
             "current_chapter": cur_chap,
             "spoiler_shield_enabled": shield_on,
             "chapter_count": len(chapters),
+            "image_count": sum(int(ch["image_count"]) for ch in chapters),
         },
         "chapters": [
             {
@@ -386,6 +400,7 @@ def get_book(
                 "summary": ch["summary"] if (not shield_on or ch["chapter_number"] <= cur_chap) else "Locked behind your reading bookmark.",
                 "word_count": ch["word_count"],
                 "chunk_count": ch["chunk_count"],
+                "image_count": int(ch["image_count"]) if (not shield_on or ch["chapter_number"] <= cur_chap) else 0,
                 "unlocked": (not shield_on) or (ch["chapter_number"] <= cur_chap),
             }
             for ch in chapters
@@ -477,7 +492,7 @@ async def upload_book(
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
     try:
-        text = extract_text_from_file(file.filename or "book.txt", raw_bytes)
+        text, extracted_images = extract_file_with_images(file.filename or "book.txt", raw_bytes)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -515,9 +530,20 @@ async def upload_book(
         ),
     )
 
+    normalized_text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    search_cursor = 0
+    chap_records: list[tuple[str, int, int, int]] = []
     total_chunks = 0
     for ch in parsed_chapters:
         chap_id = f"{book_id}_ch{ch.chapter_number}_{uuid.uuid4().hex[:4]}"
+        snippet = ch.content[:120].strip()
+        pos = normalized_text.find(snippet, search_cursor) if snippet else -1
+        if pos < 0:
+            pos = search_cursor
+        end_pos = pos + len(ch.content)
+        search_cursor = min(len(normalized_text), max(search_cursor, end_pos))
+        chap_records.append((chap_id, ch.chapter_number, pos, max(pos + 1, end_pos)))
+
         conn.execute(
             """
             INSERT INTO chapters (
@@ -545,6 +571,50 @@ async def upload_book(
             embed_now=False,
         )
 
+    saved_images = 0
+    if extracted_images and chap_records:
+        book_media_dir = _get_media_dir() / book_id
+        book_media_dir.mkdir(parents=True, exist_ok=True)
+        first_cover_url = ""
+        per_chap_sort: dict[str, int] = {}
+        for img in extracted_images:
+            target = chap_records[-1]
+            for rec in chap_records:
+                if img.text_offset <= rec[3]:
+                    target = rec
+                    break
+            target_cid, _chnum, c_start, c_end = target
+            span = max(1, c_end - c_start)
+            placement = min(0.95, max(0.05, round((img.text_offset - c_start) / span, 3)))
+            fname = f"p{img.page_number}_i{img.index_on_page}_{uuid.uuid4().hex[:6]}.{img.ext}"
+            (book_media_dir / fname).write_bytes(img.data)
+            url = f"/media/{book_id}/{fname}"
+            if not first_cover_url:
+                first_cover_url = url
+            sort_idx = per_chap_sort.get(target_cid, 0)
+            per_chap_sort[target_cid] = sort_idx + 1
+            conn.execute(
+                """
+                INSERT INTO chapter_images (
+                    id, book_id, chapter_id, image_url, caption, page_number, placement_ratio, sort_order, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    f"img_{uuid.uuid4().hex[:12]}",
+                    book_id,
+                    target_cid,
+                    url,
+                    img.caption,
+                    img.page_number,
+                    placement,
+                    sort_idx,
+                    now,
+                ),
+            )
+            saved_images += 1
+        if first_cover_url:
+            conn.execute("UPDATE books SET cover_url = ? WHERE id = ?", (first_cover_url, book_id))
+
     embedding_engine.ensure_corpus_embeddings(conn)
 
     return {
@@ -552,6 +622,7 @@ async def upload_book(
         "title": clean_title,
         "chapters_created": len(parsed_chapters),
         "chunks_indexed": total_chunks,
+        "images_extracted": saved_images,
     }
 
 
@@ -562,6 +633,7 @@ def delete_book(book_id: str, conn: sqlite3.Connection = Depends(get_db)):
         raise HTTPException(status_code=404, detail="Book not found.")
     conn.execute("DELETE FROM chunks_fts WHERE book_id = ?", (book_id,))
     conn.execute("DELETE FROM books WHERE id = ?", (book_id,))
+    shutil.rmtree(_get_media_dir() / book_id, ignore_errors=True)
     embedding_engine.invalidate_cache()
     return {"deleted": True, "book_id": book_id}
 
@@ -610,7 +682,7 @@ def get_chapter(
 ):
     row = conn.execute(
         """
-        SELECT c.*, b.title AS book_title, b.author AS book_author
+        SELECT c.*, b.title AS book_title, b.author AS book_author, b.cover_url AS book_cover_url
         FROM chapters c JOIN books b ON b.id = c.book_id
         WHERE c.book_id = ? AND c.id = ?
         """,
@@ -657,16 +729,40 @@ def get_chapter(
         )
         cur_chap = advanced_chap
 
+    chapter_images: list[dict] = []
+    if can_read:
+        img_rows = conn.execute(
+            """
+            SELECT id, image_url, caption, page_number, placement_ratio, sort_order
+            FROM chapter_images
+            WHERE book_id = ? AND chapter_id = ?
+            ORDER BY placement_ratio ASC, sort_order ASC, created_at ASC
+            """,
+            (book_id, chapter_id),
+        ).fetchall()
+        chapter_images = [
+            {
+                "id": ir["id"],
+                "image_url": ir["image_url"],
+                "caption": ir["caption"],
+                "page_number": ir["page_number"],
+                "placement_ratio": float(ir["placement_ratio"]),
+            }
+            for ir in img_rows
+        ]
+
     return {
         "chapter": {
             "id": row["id"],
             "book_id": row["book_id"],
             "book_title": row["book_title"],
             "book_author": row["book_author"],
+            "book_cover_url": row["book_cover_url"] or "",
             "chapter_number": row["chapter_number"],
             "title": row["title"],
             "summary": row["summary"] if can_read else "",
             "content": row["content"] if can_read else "",
+            "images": chapter_images,
             "word_count": row["word_count"],
             "locked": locked,
             "peeking": locked and peek,
@@ -755,6 +851,95 @@ def delete_chapter(book_id: str, chapter_id: str, conn: sqlite3.Connection = Dep
     conn.execute("DELETE FROM chapters WHERE id = ?", (chapter_id,))
     embedding_engine.invalidate_cache()
     return {"deleted": True, "chapter_id": chapter_id}
+
+
+@app.post("/api/books/{book_id}/chapters/{chapter_id}/images", status_code=201)
+async def upload_chapter_image(
+    book_id: str,
+    chapter_id: str,
+    file: UploadFile = File(...),
+    caption: str = Form(default=""),
+    placement_ratio: float = Form(default=1.0),
+    conn: sqlite3.Connection = Depends(get_db),
+    _user: dict | None = Depends(get_optional_user),
+):
+    ch_row = conn.execute(
+        "SELECT id FROM chapters WHERE id = ? AND book_id = ?",
+        (chapter_id, book_id),
+    ).fetchone()
+    if not ch_row:
+        raise HTTPException(status_code=404, detail="Chapter not found.")
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded image file is empty.")
+    if len(raw_bytes) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Image exceeds 10 MB limit.")
+
+    ext = detect_image_ext(raw_bytes)
+    if not ext:
+        raise HTTPException(status_code=400, detail="Unsupported image format. Upload PNG, JPG, GIF, or WebP.")
+
+    book_media_dir = _get_media_dir() / book_id
+    book_media_dir.mkdir(parents=True, exist_ok=True)
+    img_id = f"img_{uuid.uuid4().hex[:12]}"
+    fname = f"{img_id}.{ext}"
+    (book_media_dir / fname).write_bytes(raw_bytes)
+    image_url = f"/media/{book_id}/{fname}"
+    clamped_ratio = max(0.0, min(1.0, float(placement_ratio)))
+    max_sort = conn.execute(
+        "SELECT COALESCE(MAX(sort_order), -1) FROM chapter_images WHERE chapter_id = ?",
+        (chapter_id,),
+    ).fetchone()[0]
+    now = utc_now_iso()
+    clean_cap = caption.strip()[:240]
+
+    conn.execute(
+        """
+        INSERT INTO chapter_images (
+            id, book_id, chapter_id, image_url, caption, page_number, placement_ratio, sort_order, created_at
+        ) VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)
+        """,
+        (img_id, book_id, chapter_id, image_url, clean_cap, clamped_ratio, int(max_sort) + 1, now),
+    )
+    book_row = conn.execute("SELECT cover_url FROM books WHERE id = ?", (book_id,)).fetchone()
+    if book_row and not (book_row["cover_url"] or "").strip():
+        conn.execute("UPDATE books SET cover_url = ? WHERE id = ?", (image_url, book_id))
+
+    return {
+        "image": {
+            "id": img_id,
+            "image_url": image_url,
+            "caption": clean_cap,
+            "page_number": None,
+            "placement_ratio": clamped_ratio,
+        }
+    }
+
+
+@app.delete("/api/books/{book_id}/chapters/{chapter_id}/images/{image_id}")
+def delete_chapter_image(
+    book_id: str,
+    chapter_id: str,
+    image_id: str,
+    conn: sqlite3.Connection = Depends(get_db),
+    _user: dict | None = Depends(get_optional_user),
+):
+    row = conn.execute(
+        "SELECT id, image_url FROM chapter_images WHERE id = ? AND book_id = ? AND chapter_id = ?",
+        (image_id, book_id, chapter_id),
+    ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Chapter image not found.")
+    conn.execute("DELETE FROM chapter_images WHERE id = ?", (image_id,))
+
+    rel = str(row["image_url"] or "")
+    if rel.startswith("/media/"):
+        media_root = _get_media_dir().resolve()
+        candidate = (media_root / rel[len("/media/") :]).resolve()
+        if candidate.is_relative_to(media_root) and candidate.is_file():
+            candidate.unlink(missing_ok=True)
+    return {"deleted": True, "image_id": image_id}
 
 
 # --- Reading Progress (Spoiler Shield) ---
@@ -979,12 +1164,38 @@ async def import_gutenberg(
 
     embedding_engine.ensure_corpus_embeddings(conn)
 
+    # Best-effort fetch cover + real illustrations for newly imported Gutenberg editions
+    try:
+        cover_path = COVERS_DIR / f"pg{gid}.jpg"
+        if not cover_path.exists():
+            with httpx.Client(timeout=httpx.Timeout(10.0, connect=4.0), follow_redirects=True) as c_client:
+                cr = c_client.get(f"https://www.gutenberg.org/cache/epub/{gid}/pg{gid}.cover.medium.jpg")
+                if cr.status_code == 200 and len(cr.content) > 1000 and cr.headers.get("content-type", "").startswith("image"):
+                    cover_path.write_bytes(cr.content)
+        if cover_path.exists():
+            conn.execute("UPDATE books SET cover_url = ? WHERE id = ?", (f"/covers/pg{gid}.jpg", book_id))
+    except Exception:
+        pass
+
+    images_imported = 0
+    try:
+        images_imported = import_illustrations_for_book(
+            conn,
+            book_id=book_id,
+            gid=gid,
+            media_root=_get_media_dir(),
+            cache_dir=Path(config.settings.db_path).parent / "gutenberg_cache",
+        )
+    except Exception:
+        images_imported = 0
+
     return {
         "book_id": book_id,
         "title": clean_title,
         "author": clean_author,
         "chapters_created": len(parsed_chapters),
         "chunks_indexed": total_chunks,
+        "images_imported": images_imported,
     }
 
 
@@ -1495,6 +1706,15 @@ if FRONTEND_DIR.exists():
 COVERS_DIR = DATA_DIR / "covers"
 COVERS_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/covers", StaticFiles(directory=str(COVERS_DIR)), name="covers")
+
+
+@app.get("/media/{filepath:path}")
+def serve_media(filepath: str):
+    media_root = _get_media_dir().resolve()
+    target = (media_root / filepath).resolve()
+    if not target.is_relative_to(media_root) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Media file not found.")
+    return FileResponse(str(target), headers={"Cache-Control": "public, max-age=86400"})
 
 
 @app.get("/")

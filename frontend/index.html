@@ -259,6 +259,7 @@
             <button type="button" id="readerAskChapBtn" class="btn-primary sm">Ask AI About Chapter</button>
             <button type="button" id="readerGlossaryBtn" class="btn-ghost sm">Glossary</button>
             <button type="button" id="readerAddChapBtn" class="btn-ghost sm">+ Chapter</button>
+            <button type="button" id="readerAddImgBtn" class="btn-ghost sm">+ Image</button>
             <button type="button" id="fontDecBtn" class="icon-btn" title="Smaller text">A-</button>
             <button type="button" id="fontIncBtn" class="icon-btn" title="Larger text">A+</button>
           </div>
@@ -400,6 +401,41 @@
         <button type="submit" class="btn-primary">Save Chapter</button>
       </div>
     </form>
+  </dialog>
+
+  <!-- MODAL: ADD CHAPTER IMAGE -->
+  <dialog id="addImageModal" class="modal">
+    <div class="modal-head">
+      <h3>Add Picture to Chapter</h3>
+      <button type="button" class="icon-btn" data-close="addImageModal">✕</button>
+    </div>
+    <form id="addImageForm" class="stack-form">
+      <label><span>Image file (.png, .jpg, .webp, .gif)</span><input type="file" id="newImgFile" accept="image/png,image/jpeg,image/webp,image/gif" required></label>
+      <label><span>Caption (optional)</span><input type="text" id="newImgCaption" maxlength="240" placeholder="Illustration caption or figure title"></label>
+      <label><span>Position in chapter</span>
+        <select id="newImgPlacement">
+          <option value="0.0">Top of chapter</option>
+          <option value="0.5">Middle of chapter</option>
+          <option value="1.0" selected>End of chapter</option>
+        </select>
+      </label>
+      <p id="addImgErr" class="err"></p>
+      <div class="row end">
+        <button type="button" class="btn-ghost" data-close="addImageModal">Cancel</button>
+        <button type="submit" id="addImgSubmitBtn" class="btn-primary">Upload Picture</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- MODAL: IMAGE LIGHTBOX -->
+  <dialog id="imageLightboxModal" class="modal lightbox-modal">
+    <div class="modal-head">
+      <span id="lightboxCaption" class="muted small">Picture preview</span>
+      <button type="button" class="icon-btn" data-close="imageLightboxModal">✕</button>
+    </div>
+    <div class="lightbox-frame">
+      <img id="lightboxImg" src="" alt="Book picture preview">
+    </div>
   </dialog>
 
   <!-- MODAL: TRANSFORMER & AI SETTINGS -->

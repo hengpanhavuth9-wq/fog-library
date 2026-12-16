@@ -441,7 +441,7 @@ export function renderLibraryView(handlers) {
     meta.append(
       el("h3", "lib-title", b.title),
       el("div", "lib-author", b.author),
-      el("div", "lib-sub", `${b.genre} · ${b.chapter_count} ch${b.word_count ? ` · ${Math.max(1, Math.round(b.word_count / 1000))}k words` : ""}`)
+      el("div", "lib-sub", `${b.genre} · ${b.chapter_count} ch${b.word_count ? ` · ${Math.max(1, Math.round(b.word_count / 1000))}k words` : ""}${b.image_count ? ` · ${b.image_count} pics` : ""}`)
     );
 
     const actions = el("div", "lib-actions");
@@ -464,24 +464,70 @@ export function renderLibraryView(handlers) {
   }
 }
 
+function isSafeImageUrl(url) {
+  if (!url || typeof url !== "string") return false;
+  const trimmed = url.trim();
+  return trimmed.startsWith("/media/") || trimmed.startsWith("/covers/") || /^https:\/\//i.test(trimmed);
+}
+
+function openLightbox(url, caption) {
+  if (!isSafeImageUrl(url)) return;
+  const modal = $("imageLightboxModal");
+  const img = $("lightboxImg");
+  const cap = $("lightboxCaption");
+  if (!modal || !img) return;
+  img.src = url;
+  img.alt = caption || "Book picture";
+  if (cap) cap.textContent = caption || "Book illustration";
+  modal.showModal();
+}
+
+function buildFigureNode(imgItem, handlers) {
+  const fig = el("figure", "reader-figure");
+  if (isSafeImageUrl(imgItem.image_url)) {
+    const img = el("img");
+    img.loading = "lazy";
+    img.src = imgItem.image_url;
+    img.alt = imgItem.caption || "Chapter illustration";
+    img.title = "Click to enlarge";
+    img.onclick = () => openLightbox(imgItem.image_url, imgItem.caption);
+    fig.append(img);
+  }
+  const bar = el("figcaption", "reader-figcaption");
+  const labelText = imgItem.caption || (imgItem.page_number ? `Page ${imgItem.page_number} illustration` : "Illustration");
+  bar.append(el("span", null, labelText));
+  if (imgItem.id && imgItem.book_id && imgItem.chapter_id && handlers?.onDeleteChapterImage) {
+    const del = el("button", "figure-del-btn", "Remove");
+    del.type = "button";
+    del.title = "Remove picture";
+    del.onclick = () => handlers.onDeleteChapterImage(imgItem.book_id, imgItem.chapter_id, imgItem.id);
+    bar.append(del);
+  }
+  fig.append(bar);
+  return fig;
+}
+
 export function renderReaderView(handlers) {
   const ch = state.readerChapterData;
   const detail = state.readerBookDetail;
   const wrap = $("readerContentWrap");
   const chapSel = $("readerChapterSelect");
   const bmBtn = $("readerBookmarkBtn");
+  const addImgBtn = $("readerAddImgBtn");
 
   if (!ch || !detail) {
     chapSel.replaceChildren();
     bmBtn.hidden = true;
+    if (addImgBtn) addImgBtn.hidden = true;
     wrap.replaceChildren(el("p", "muted", "Choose any book from Books Read or Library to start reading."));
     return;
   }
 
   chapSel.replaceChildren();
   for (const item of detail.chapters || []) {
+    const picTag = item.unlocked && item.image_count > 0 ? " 🖼" : "";
     const label = item.unlocked
-      ? `Ch. ${item.chapter_number}: ${item.title}`
+      ? `Ch. ${item.chapter_number}: ${item.title}${picTag}`
       : `🔒 Ch. ${item.chapter_number}: ${item.title}`;
     const opt = el("option", null, label);
     opt.value = item.id;
@@ -496,13 +542,30 @@ export function renderReaderView(handlers) {
   } else {
     bmBtn.hidden = true;
   }
+  if (addImgBtn) {
+    addImgBtn.hidden = ch.locked && !ch.peeking;
+  }
 
   const art = el("article", "reader-article");
   art.style.setProperty("--reader-size", `${state.readerFontSize}px`);
-  art.append(
-    el("div", "muted small", `${ch.book_title} · by ${ch.book_author} · Chapter ${ch.chapter_number} (${ch.word_count} words)`),
+
+  const headerCard = el("div", "reader-header-card");
+  if (isSafeImageUrl(ch.book_cover_url)) {
+    const cov = el("img", "reader-cover-thumb");
+    cov.src = ch.book_cover_url;
+    cov.alt = `${ch.book_title} cover`;
+    cov.title = "Click to view full cover";
+    cov.onclick = () => openLightbox(ch.book_cover_url, `${ch.book_title} — Cover`);
+    headerCard.append(cov);
+  }
+  const headText = el("div", "reader-header-text");
+  const imgCount = (ch.images || []).length;
+  headText.append(
+    el("div", "muted small", `${ch.book_title} · by ${ch.book_author} · Chapter ${ch.chapter_number} (${ch.word_count} words${imgCount ? ` · ${imgCount} pictures` : ""})`),
     el("h1", null, ch.title)
   );
+  headerCard.append(headText);
+  art.append(headerCard);
 
   if (ch.locked && !ch.peeking) {
     const box = el("div", "spoiler-box");
@@ -532,23 +595,61 @@ export function renderReaderView(handlers) {
   const raw = ch.content || "";
   const hl = state.highlightSpan && state.highlightSpan.chapterId === ch.id ? state.highlightSpan : null;
   let markNode = null;
+  const paraNodes = [];
+
+  const createBlockNode = (blockText) => {
+    const t = blockText.trim();
+    if (!t) return null;
+    const mdImg = t.match(/^!\[([^\]]*)\]\(([^)\s]+)\)$/);
+    if (mdImg && isSafeImageUrl(mdImg[2])) {
+      return buildFigureNode({ image_url: mdImg[2], caption: mdImg[1].trim() }, handlers);
+    }
+    return el("p", null, t);
+  };
 
   if (hl && hl.end > hl.start && hl.start >= 0 && hl.end <= raw.length) {
-    const appendParas = (txt) => {
+    const pushTextBlocks = (txt) => {
       for (const p of txt.split(/\n\s*\n/)) {
-        if (p.trim()) prose.append(el("p", null, p.trim()));
+        const node = createBlockNode(p);
+        if (node) paraNodes.push(node);
       }
     };
-    appendParas(raw.slice(0, hl.start));
+    pushTextBlocks(raw.slice(0, hl.start));
     const p = el("p");
     markNode = el("mark", "cite-highlight", raw.slice(hl.start, hl.end));
     p.append(markNode);
-    prose.append(p);
-    appendParas(raw.slice(hl.end));
+    paraNodes.push(p);
+    pushTextBlocks(raw.slice(hl.end));
   } else {
     for (const p of raw.split(/\n\s*\n/)) {
-      if (p.trim()) prose.append(el("p", null, p.trim()));
+      const node = createBlockNode(p);
+      if (node) paraNodes.push(node);
     }
+  }
+
+  // Interleave chapter_images cleanly according to placement_ratio without disturbing text offsets
+  const chImages = (ch.images || []).map((img) => ({ ...img, book_id: ch.book_id, chapter_id: ch.id }));
+  const bucketBefore = new Map();
+  const tailImages = [];
+  for (const img of chImages) {
+    const ratio = Number.isFinite(img.placement_ratio) ? img.placement_ratio : 1.0;
+    if (ratio >= 0.96 || paraNodes.length === 0) {
+      tailImages.push(img);
+    } else {
+      const slot = Math.min(paraNodes.length - 1, Math.max(0, Math.round(ratio * paraNodes.length)));
+      if (!bucketBefore.has(slot)) bucketBefore.set(slot, []);
+      bucketBefore.get(slot).push(img);
+    }
+  }
+
+  paraNodes.forEach((node, idx) => {
+    if (bucketBefore.has(idx)) {
+      for (const img of bucketBefore.get(idx)) prose.append(buildFigureNode(img, handlers));
+    }
+    prose.append(node);
+  });
+  for (const img of tailImages) {
+    prose.append(buildFigureNode(img, handlers));
   }
   art.append(prose);
 

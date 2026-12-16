@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import re
 from dataclasses import dataclass
@@ -34,24 +35,101 @@ class TextChunk:
     token_count: int
 
 
-def extract_text_from_file(filename: str, raw_bytes: bytes) -> str:
+@dataclass
+class ExtractedImage:
+    page_number: int
+    index_on_page: int
+    ext: str
+    data: bytes
+    caption: str
+    text_offset: int
+
+
+MAX_PDF_IMAGES = 200
+
+
+def detect_image_ext(data: bytes) -> str | None:
+    """Return canonical image extension from magic bytes, or None if unsupported."""
+    if not data or len(data) < 12:
+        return None
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def extract_file_with_images(filename: str, raw_bytes: bytes) -> tuple[str, list[ExtractedImage]]:
+    """Extract text and embedded images (for PDFs) in a single pass."""
     lower = filename.lower()
     if lower.endswith(".pdf"):
         reader = PdfReader(io.BytesIO(raw_bytes))
-        pages = []
-        for page in reader.pages:
-            txt = page.extract_text() or ""
-            if txt.strip():
-                pages.append(txt.strip())
-        return "\n\n".join(pages)
+        pages: list[str] = []
+        images: list[ExtractedImage] = []
+        cur_offset = 0
+        for page_num, page in enumerate(reader.pages, start=1):
+            txt = (page.extract_text() or "").strip()
+            page_offset = cur_offset
+            if txt:
+                pages.append(txt)
+                cur_offset += len(txt) + 2
+
+            if len(images) >= MAX_PDF_IMAGES:
+                continue
+            try:
+                page_images = list(page.images)
+            except Exception:
+                page_images = []
+            seen_hashes: set[str] = set()
+            for idx_on_page, img in enumerate(page_images):
+                if len(images) >= MAX_PDF_IMAGES:
+                    break
+                try:
+                    data = bytes(img.data)
+                except Exception:
+                    continue
+                if len(data) < 60:
+                    continue
+                ext = detect_image_ext(data)
+                if not ext:
+                    continue
+                digest = hashlib.sha256(data).hexdigest()
+                if digest in seen_hashes:
+                    continue
+                seen_hashes.add(digest)
+                images.append(
+                    ExtractedImage(
+                        page_number=page_num,
+                        index_on_page=idx_on_page,
+                        ext=ext,
+                        data=data,
+                        caption=f"Page {page_num} illustration",
+                        text_offset=page_offset,
+                    )
+                )
+
+        combined_text = "\n\n".join(pages)
+        if not combined_text.strip() and images:
+            combined_text = f"Illustrated PDF ({len(reader.pages)} pages, {len(images)} pictures)."
+        return combined_text, images
+
     if lower.endswith((".txt", ".md", ".markdown")):
         for enc in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
             try:
-                return raw_bytes.decode(enc)
+                return raw_bytes.decode(enc), []
             except UnicodeDecodeError:
                 continue
-        return raw_bytes.decode("utf-8", errors="replace")
+        return raw_bytes.decode("utf-8", errors="replace"), []
     raise ValueError("Unsupported file type. Upload a .pdf, .txt, or .md file.")
+
+
+def extract_text_from_file(filename: str, raw_bytes: bytes) -> str:
+    text, _ = extract_file_with_images(filename, raw_bytes)
+    return text
 
 
 def make_summary(text: str, max_chars: int = 240) -> str:

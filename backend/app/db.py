@@ -60,6 +60,23 @@ CREATE TABLE IF NOT EXISTS chapters (
     FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS chapter_images (
+    id TEXT PRIMARY KEY,
+    book_id TEXT NOT NULL,
+    chapter_id TEXT NOT NULL,
+    image_url TEXT NOT NULL,
+    caption TEXT NOT NULL DEFAULT '',
+    page_number INTEGER,
+    placement_ratio REAL NOT NULL DEFAULT 1.0,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE,
+    FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_chapter_images_chapter ON chapter_images(chapter_id, placement_ratio, sort_order);
+CREATE INDEX IF NOT EXISTS idx_chapter_images_book ON chapter_images(book_id);
+
 CREATE TABLE IF NOT EXISTS chunks (
     id TEXT PRIMARY KEY,
     book_id TEXT NOT NULL,
