@@ -1432,15 +1432,17 @@ def api_history(
 
 _TITLE_FILLER_RE = re.compile(
     r"^(?:"
+    r"(?:hi|hello|hey|ok|okay|yo)[,\s]+|"
     r"can you (?:please )?(?:find|tell|show|give|recommend|suggest|explain|summarize)|"
     r"could you (?:please )?(?:find|tell|show|give|recommend|suggest|explain|summarize)|"
     r"please |tell me |recommend me |recommend |suggest me |suggest |"
+    r"i want to (?:read|know)(?: about)? |i feel like reading |looking for |"
+    r"is there |are there |what books? (?:do you have)?|"
     r"what books? (?:in this library )?(?:are |deal with |is |do you recommend )?|"
     r"which books? (?:in this library )?(?:are |deal with |about )?|"
     r"what about |how about |what is |what's |who are |who is |why does |why did |how does |how did |"
-    r"i want to read |i feel like reading |looking for |"
     r"some book(?:s)? |a book(?:s)? |about |for me"
-    r")+\s*",
+    r")+[\s,]*",
     re.IGNORECASE,
 )
 
@@ -1458,7 +1460,12 @@ def _make_short_chat_title(
 
     if not clean or low in {"hi", "hello", "hey", "yo", "sup", "good morning", "good evening", "good afternoon"}:
         return "Quick Chat"
-    if intent == "reading_progress":
+    eff_intent = intent
+    if not eff_intent:
+        eff_intent, det_bid = classify_user_intent(clean, books, book_id)
+        if not book_id:
+            book_id = det_bid
+    if eff_intent == "reading_progress":
         return "Reading Progress"
 
     # Prefer the detected library book title (shortened cleanly)
@@ -1481,21 +1488,26 @@ def _make_short_chat_title(
             out = cand
         return out or short_book[:26].rstrip()
 
-    # Strip conversational fluff to extract the 2-4 word topic
+    # Strip conversational fluff to extract the 2-4 topic words
     topic = clean
-    for _ in range(3):
+    for _ in range(5):
         updated = _TITLE_FILLER_RE.sub("", topic).strip(" .,-:;")
         if updated == topic or len(updated) < 3:
             break
         topic = updated
     topic = re.sub(r"\s+(?:for me|in this library|in the library|please|so far)\s*$", "", topic, flags=re.I).strip()
 
-    skip_small = {"a", "an", "the", "me", "some", "my", "to", "of", "in", "on", "for", "with", "is", "are", "it"}
-    lower_words = {"and", "or", "of", "in", "on", "to", "with"}
-    raw_words = [w for w in topic.split() if w]
+    skip_small = {
+        "a", "an", "the", "me", "my", "i", "you", "we", "they", "he", "she", "his", "her", "their",
+        "some", "to", "of", "in", "on", "for", "with", "is", "are", "was", "were", "it",
+        "do", "does", "did", "can", "could", "would", "should", "have", "has", "want", "know",
+        "about", "there", "that", "this", "these", "those", "or",
+    }
+    lower_words = {"and", "of", "in", "on", "to", "with"}
+    raw_words = [w.strip(",.:;") for w in topic.split() if w.strip(",.:;")]
     filtered = [w for i, w in enumerate(raw_words) if w.lower() not in skip_small or (i > 0 and w.lower() in lower_words)]
     if not filtered:
-        filtered = raw_words or clean.split()
+        filtered = [w for w in raw_words if w.lower() not in {"a", "an", "the"}] or clean.split()
 
     title_words: list[str] = []
     for i, w in enumerate(filtered[:4]):
@@ -1513,6 +1525,8 @@ def _make_short_chat_title(
         if len(cand) > 26:
             break
         res = cand
+    if res.lower() in {"book", "books", "read", "library"}:
+        return "Book Recommendations"
     return res or clean[:26].rstrip()
 
 
