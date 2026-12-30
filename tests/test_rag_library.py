@@ -1216,4 +1216,46 @@ def test_rag_eval_benchmark_endpoint_zero_spoiler_leaks(client: TestClient):
     for m_name, metrics in data["modes"].items():
         assert metrics["spoiler_leak_rate"] == 0.0, f"Spoiler leak in {m_name}"
         assert metrics["spoiler_leaks"] == 0
+        assert metrics["spoiler_tests_total"] >= 4
+        assert 0.0 <= metrics["ndcg_at_k"] <= 1.0
+        assert "by_bucket" in metrics and "spoiler_shield" in metrics["by_bucket"]
     assert data["modes"]["hybrid_rerank"]["recall_at_k"] > 0.5
+
+
+def test_query_embedding_cache_and_vectorized_spoiler_mask(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    from backend.app import db
+    from backend.app.rag.retriever import search_library
+
+    embedding_engine.clear_query_cache()
+    orig_embed = embedding_engine.embed_texts
+    calls = {"n": 0}
+
+    def _counting_embed(texts, titles=None):
+        calls["n"] += 1
+        return orig_embed(texts, titles=titles)
+
+    monkeypatch.setattr(embedding_engine, "embed_texts", _counting_embed)
+    v1 = embedding_engine.embed_query("supreme excellence without fighting")
+    v2 = embedding_engine.embed_query("supreme excellence without fighting")
+    assert calls["n"] == 1
+    assert (v1 == v2).all()
+
+    embedding_engine.clear_query_cache()
+    _ = embedding_engine.embed_query("supreme excellence without fighting")
+    assert calls["n"] == 2
+
+    # Verify progress_override strictly enforces Spoiler Shield without persisting to DB
+    with db.db_session() as conn:
+        res = search_library(
+            conn=conn,
+            user_id=None,
+            query="Arctic ice Walton Clerval Elizabeth wedding murder",
+            book_id="book_frankenstein",
+            mode="hybrid",
+            respect_spoilers=True,
+            top_k=5,
+            progress_override={"book_frankenstein": (2, True)},
+        )
+        assert res["trace"]["held_back_chunks"] > 0
+        assert all(h["chapter_number"] <= 2 for h in res["hits"])
+        assert conn.execute("SELECT COUNT(*) FROM reading_progress").fetchone()[0] == 0

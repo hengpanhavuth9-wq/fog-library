@@ -898,7 +898,7 @@ export function renderBenchmarkTable(data) {
   const table = el("table", "bench-table");
   const thead = el("thead");
   const hr = el("tr");
-  for (const label of ["Mode", "R@1", `R@${data.top_k}`, "MRR", "Leaks", "Avg ms"]) {
+  for (const label of ["Mode", "R@1", `R@${data.top_k}`, "MRR", "NDCG", "Leaks", "Avg ms"]) {
     hr.append(el("th", null, label));
   }
   thead.append(hr);
@@ -912,6 +912,7 @@ export function renderBenchmarkTable(data) {
       el("td", null, `${(m.recall_at_1 * 100).toFixed(0)}%`),
       el("td", null, `${(m.recall_at_k * 100).toFixed(0)}%`),
       el("td", null, m.mrr.toFixed(3)),
+      el("td", null, (m.ndcg_at_k ?? 0).toFixed(3)),
       el("td", null, `${m.spoiler_leaks}/${m.spoiler_tests_total}`),
       el("td", null, `${m.avg_ms.toFixed(1)}`)
     );

@@ -117,10 +117,13 @@ def search_library(
     respect_spoilers: bool = True,
     top_k: int = 6,
     rerank: bool = True,
+    progress_override: dict[str, tuple[int, bool]] | None = None,
 ) -> dict:
     t0 = time.perf_counter()
     normalized_mode = mode if mode in {"hybrid", "semantic", "lexical"} else "hybrid"
     progress_map = get_user_progress_map(conn, user_id)
+    if progress_override:
+        progress_map.update(progress_override)
 
     effective_book_ids: list[str] | None = None
     if book_id:
@@ -130,56 +133,69 @@ def search_library(
         if deduped:
             effective_book_ids = deduped
 
-    # 1. Fetch all chunks in requested scope (before spoiler filter, to compute transparency stats)
-    scope_clauses = ["1=1"]
-    scope_params: list[object] = []
-    if effective_book_ids:
-        marks = ",".join("?" * len(effective_book_ids))
-        scope_clauses.append(f"ch.book_id IN ({marks})")
-        scope_params.extend(effective_book_ids)
-    if chapter_id:
-        scope_clauses.append("ch.chapter_id = ?")
-        scope_params.append(chapter_id)
+    def _is_chunk_open(bid: str, chap_num: int) -> bool:
+        if not respect_spoilers:
+            return True
+        cur_chap, shield_on = progress_map.get(bid, (0, False))
+        return not (shield_on and chap_num > cur_chap)
 
-    # Lightweight scope scan (ids only); full rows are fetched later for candidates only
-    scope_sql = f"""
-        SELECT ch.id, ch.book_id, ch.chapter_number
-        FROM chunks ch
-        WHERE {' AND '.join(scope_clauses)}
-    """
-    all_scope_rows = conn.execute(scope_sql, scope_params).fetchall()
-
-    eligible_rows: list[sqlite3.Row] = []
-    chunk_map_status: list[dict] = []
-    for row in all_scope_rows:
-        cur_chap, shield_on = progress_map.get(row["book_id"], (0, False))
-        is_open = True
-        if respect_spoilers and shield_on and row["chapter_number"] > cur_chap:
-            is_open = False
-        if is_open:
-            eligible_rows.append(row)
-        if len(chunk_map_status) < 400:
-            chunk_map_status.append(
-                {
-                    "chunk_id": row["id"],
-                    "book_id": row["book_id"],
-                    "chapter_number": row["chapter_number"],
-                    "open": is_open,
-                }
-            )
-
-    total_in_scope = len(all_scope_rows)
-    unlocked_count = len(eligible_rows)
-    held_back_count = total_in_scope - unlocked_count
-
-    eligible_by_id = {r["id"]: r for r in eligible_rows}
-    eligible_ids = list(eligible_by_id.keys())
     query_tokens = extract_query_tokens(query, drop_stopwords=True)
+    eligible_mask = None
+
+    # 1. Fast Scope & Spoiler-Shield Statistics (zero 32k-row Python scan)
+    if normalized_mode == "lexical":
+        scope_clauses = ["1=1"]
+        scope_params: list[object] = []
+        if effective_book_ids:
+            marks = ",".join("?" * len(effective_book_ids))
+            scope_clauses.append(f"ch.book_id IN ({marks})")
+            scope_params.extend(effective_book_ids)
+        if chapter_id:
+            scope_clauses.append("ch.chapter_id = ?")
+            scope_params.append(chapter_id)
+        where_sql = " AND ".join(scope_clauses)
+
+        total_in_scope = 0
+        unlocked_count = 0
+        for gr in conn.execute(
+            f"SELECT ch.book_id, ch.chapter_number, COUNT(*) AS cnt FROM chunks ch WHERE {where_sql} GROUP BY ch.book_id, ch.chapter_number",
+            scope_params,
+        ).fetchall():
+            cnt = int(gr["cnt"])
+            total_in_scope += cnt
+            if _is_chunk_open(gr["book_id"], int(gr["chapter_number"])):
+                unlocked_count += cnt
+        held_back_count = total_in_scope - unlocked_count
+
+        sample_rows = conn.execute(
+            f"SELECT ch.id, ch.book_id, ch.chapter_number FROM chunks ch WHERE {where_sql} LIMIT 400",
+            scope_params,
+        ).fetchall()
+        chunk_map_status = [
+            {
+                "chunk_id": sr["id"],
+                "book_id": sr["book_id"],
+                "chapter_number": int(sr["chapter_number"]),
+                "open": _is_chunk_open(sr["book_id"], int(sr["chapter_number"])),
+            }
+            for sr in sample_rows
+        ]
+    else:
+        embedding_engine.ensure_corpus_embeddings(conn)
+        (
+            total_in_scope,
+            unlocked_count,
+            held_back_count,
+            eligible_mask,
+            chunk_map_status,
+        ) = embedding_engine.build_scope_mask(
+            conn, progress_map, effective_book_ids, chapter_id, respect_spoilers
+        )
 
     # 2. Lexical BM25 via SQLite FTS5
     bm25_scores: dict[str, float] = {}
     fts_expr = sanitize_fts_query(query)
-    if fts_expr and eligible_ids and normalized_mode in {"hybrid", "lexical"}:
+    if fts_expr and unlocked_count > 0 and normalized_mode in {"hybrid", "lexical"}:
         fts_clauses = ["chunks_fts MATCH ?"]
         fts_params: list[object] = [fts_expr]
         if effective_book_ids:
@@ -198,7 +214,8 @@ def search_library(
         try:
             fts_rows = conn.execute(
                 f"""
-                SELECT chunk_id, bm25(chunks_fts, 0.0, 0.0, 0.0, 0.0, 2.0, 1.0) AS raw_bm25
+                SELECT chunk_id, book_id, chapter_number,
+                       bm25(chunks_fts, 0.0, 0.0, 0.0, 0.0, 2.0, 1.0) AS raw_bm25
                 FROM chunks_fts
                 WHERE {' AND '.join(fts_clauses)}
                 ORDER BY raw_bm25 ASC
@@ -207,25 +224,26 @@ def search_library(
                 fts_params,
             ).fetchall()
             for r in fts_rows:
-                cid = r["chunk_id"]
-                if cid in eligible_by_id:
+                if _is_chunk_open(r["book_id"], int(r["chapter_number"])):
                     # SQLite bm25() is negative; smaller (more negative) = stronger match
-                    bm25_scores[cid] = max(0.001, -float(r["raw_bm25"]))
+                    bm25_scores[r["chunk_id"]] = max(0.001, -float(r["raw_bm25"]))
         except sqlite3.OperationalError:
             bm25_scores = {}
 
-    # 3. Dense Vector Cosine Similarity
+    # 3. Dense Vector Cosine Similarity (O(N) np.argpartition top-K + LRU query cache)
+    vec_ranked: list[tuple[str, float]] = []
     vector_scores: dict[str, float] = {}
-    if eligible_ids and query.strip() and normalized_mode in {"hybrid", "semantic"}:
-        embedding_engine.ensure_corpus_embeddings(conn)
-        vector_scores = embedding_engine.score_subset(conn, query, eligible_ids)
+    vec_rank_map: dict[str, int] = {}
+    if unlocked_count > 0 and query.strip() and normalized_mode in {"hybrid", "semantic"} and eligible_mask is not None:
+        vec_ranked, vector_scores, vec_rank_map = embedding_engine.score_top_k_masked(
+            conn=conn,
+            query=query,
+            eligible_mask=eligible_mask,
+            top_n=max(top_k * 5, 48),
+            extra_chunk_ids=list(bm25_scores.keys()),
+        )
 
-    # 4. Ranking & Reciprocal Rank Fusion (RRF)
-    vec_ranked = sorted(
-        [(cid, sc) for cid, sc in vector_scores.items() if sc > 0.0],
-        key=lambda x: x[1],
-        reverse=True,
-    )
+    # 4. Ranking & Reciprocal Rank Fusion (RRF) — fetch SQLite details ONLY for candidate pool
     top_vec_ids = [cid for cid, _ in vec_ranked[: max(top_k * 3, 18)]]
     need_ids = list(dict.fromkeys(list(bm25_scores.keys()) + top_vec_ids))
     detail_rows: dict[str, sqlite3.Row] = {}
@@ -244,12 +262,12 @@ def search_library(
             """,
             part,
         ).fetchall():
-            detail_rows[dr["id"]] = dr
-    eligible_by_id = {cid: detail_rows[cid] for cid in need_ids if cid in detail_rows and cid in eligible_by_id}
+            # Defense-in-depth Spoiler Shield check
+            if _is_chunk_open(dr["book_id"], int(dr["chapter_number"])):
+                detail_rows[dr["id"]] = dr
+    eligible_by_id = {cid: detail_rows[cid] for cid in need_ids if cid in detail_rows}
 
     bm25_ranked = sorted(bm25_scores.items(), key=lambda x: x[1], reverse=True)
-
-    vec_rank_map = {cid: rank for rank, (cid, _) in enumerate(vec_ranked, start=1)}
     bm25_rank_map = {cid: rank for rank, (cid, _) in enumerate(bm25_ranked, start=1)}
 
     scored_items: list[tuple[float, str]] = []
