@@ -2,6 +2,11 @@
 
 import { api, getToken, setToken } from "./api.js";
 import {
+  initFestiveEngine,
+  setFestiveEnabled,
+  triggerNewYearCelebration,
+} from "./festive.js";
+import {
   $,
   el,
   forceRefreshStarters,
@@ -680,7 +685,19 @@ function bindEvents() {
   $("libAddBookBtn").onclick = openAddBookModal;
   $("composerPlusBtn").onclick = openAddBookModal;
 
-  // Bottom sidebar actions: Backdrop, Theme, Settings, Account
+  // Bottom sidebar actions: Holiday, Backdrop, Theme, Settings, Account
+  $("festiveToggleBtn").onclick = () => {
+    state.festive = !state.festive;
+    localStorage.setItem("fog_festive", state.festive ? "on" : "off");
+    setFestiveEnabled(state.festive);
+    showToast(state.festive ? "Holiday Theme: ON" : "Holiday Theme: OFF");
+  };
+
+  $("holidayPill").onclick = () => {
+    triggerNewYearCelebration();
+    showToast(`Happy Holidays & New Year ${new Date().getFullYear() + 1}!`);
+  };
+
   const BG_CYCLE = [
     ["art", "Backdrop: Fog Art"],
     ["mist", "Backdrop: Ambient Mist"],
@@ -1365,6 +1382,8 @@ function bindEvents() {
 async function init() {
   document.documentElement.setAttribute("data-theme", state.theme);
   document.documentElement.setAttribute("data-bg", state.bgStyle || "art");
+  document.documentElement.setAttribute("data-festive", state.festive ? "on" : "off");
+  initFestiveEngine(state.festive);
   bindEvents();
   if (getToken()) {
     try {

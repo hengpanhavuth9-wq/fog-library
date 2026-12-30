@@ -126,6 +126,7 @@ function pickStarterQuestions() {
 export function renderHeaderAndAccount() {
   document.documentElement.setAttribute("data-theme", state.theme);
   document.documentElement.setAttribute("data-bg", state.bgStyle || "art");
+  document.documentElement.setAttribute("data-festive", state.festive ? "on" : "off");
   $("langPillText").textContent = state.language === "Khmer" ? "ខ្មែរ" : "EN";
   $("retrievalModeSelect").value = state.retrievalMode;
   $("navBooksCount").textContent = String(state.books.length);

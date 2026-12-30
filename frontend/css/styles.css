@@ -425,7 +425,8 @@ input[type=text], input[type=email], input[type=password], input[type=search], i
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.footer-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+.footer-actions { display: flex; align-items: center; gap: 0; flex-shrink: 0; }
+.footer-actions .icon-btn { width: 27px; height: 27px; border-radius: 7px; }
 
 /* Main Stage */
 .main-stage {
@@ -892,7 +893,7 @@ dialog.modal::backdrop { background: rgba(0, 0, 0, 0.6); backdrop-filter: blur(3
 .side-row:hover .side-row-main, .side-row.active .side-row-main { color: var(--ink); }
 .side-row.active { background: var(--accent-soft); }
 .sidebar-footer { padding: 10px; border-top: 1px solid var(--border); background: transparent; }
-.account-tile { padding: 7px 9px; border: 1px solid transparent; }
+.account-tile { padding: 6px 5px; gap: 8px; border: 1px solid transparent; }
 .account-tile:hover { border-color: var(--border); background: var(--hover); }
 
 /* ===== Home: 2 question chips + cover shelf ===== */
@@ -1324,6 +1325,159 @@ dialog.lightbox-modal {
 /* Light-mode backdrop readability tweak for hero heading */
 :root[data-theme="light"] .hero-header h1 {
   text-shadow: 0 1px 16px rgba(255, 255, 255, 0.65);
+}
+
+/* ===== Christmas & New Year Interactive Topper ===== */
+.festive-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 25;
+}
+:root[data-festive="off"] .festive-canvas,
+:root[data-festive="off"] .festive-topper,
+:root[data-festive="off"] .holiday-pill {
+  display: none !important;
+}
+:root[data-festive="on"] #festiveToggleBtn {
+  color: #d99b26;
+  background: rgba(246, 196, 83, 0.12);
+}
+
+.composer-card { position: relative; }
+:root[data-festive="on"] .composer-card {
+  border-top-color: rgba(217, 165, 65, 0.42);
+  box-shadow:
+    inset 0 2px 0 rgba(255, 244, 210, 0.55),
+    var(--glass-highlight),
+    var(--shadow-card);
+}
+:root[data-festive="on"] .composer-shell { gap: 22px; }
+
+.holiday-pill {
+  margin: 0 auto 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px 5px 12px;
+  border-radius: 999px;
+  background: var(--glass-surface-strong);
+  backdrop-filter: blur(18px) saturate(160%);
+  -webkit-backdrop-filter: blur(18px) saturate(160%);
+  border: 1px solid rgba(217, 165, 65, 0.45);
+  box-shadow: var(--glass-highlight), 0 6px 18px rgba(217, 165, 65, 0.14);
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink);
+  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+}
+.holiday-pill:hover {
+  transform: translateY(-2px);
+  border-color: rgba(229, 72, 77, 0.55);
+  box-shadow: var(--glass-highlight), 0 10px 24px rgba(217, 165, 65, 0.24);
+}
+.holiday-star {
+  color: #d99b26;
+  font-size: 13px;
+  animation: starSpin 5s ease-in-out infinite;
+}
+.holiday-cta {
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: linear-gradient(135deg, #d9464b, #c98f24);
+  color: #fff;
+  letter-spacing: 0.01em;
+}
+@keyframes starSpin {
+  0%, 100% { transform: scale(1) rotate(0deg); opacity: 0.9; }
+  50% { transform: scale(1.22) rotate(18deg); opacity: 1; }
+}
+
+.festive-topper {
+  position: absolute;
+  left: 20px;
+  right: 20px;
+  top: -12px;
+  height: 28px;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  pointer-events: none;
+  z-index: 6;
+}
+.garland-wire {
+  position: absolute;
+  left: -4px;
+  right: -4px;
+  top: -1px;
+  width: calc(100% + 8px);
+  height: 22px;
+  color: rgba(34, 72, 52, 0.62);
+  pointer-events: none;
+}
+:root[data-theme="dark"] .garland-wire {
+  color: rgba(130, 175, 148, 0.45);
+}
+
+.fairy-bulb {
+  position: relative;
+  pointer-events: auto;
+  width: 11px;
+  height: 15px;
+  padding: 0;
+  border: 0;
+  margin-top: var(--drop, 8px);
+  border-radius: 50% 50% 50% 50% / 38% 38% 62% 62%;
+  background: var(--bulb-color);
+  box-shadow: 0 0 10px var(--bulb-glow), 0 0 20px var(--bulb-glow);
+  animation: bulbTwinkle 3.2s ease-in-out var(--tw-delay, 0s) infinite;
+  transition: transform 0.16s ease, opacity 0.2s ease, box-shadow 0.2s ease, filter 0.2s ease;
+  cursor: pointer;
+}
+.fairy-bulb::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: -4px;
+  width: 6px;
+  height: 5px;
+  transform: translateX(-50%);
+  border-radius: 2px 2px 1px 1px;
+  background: #2f4337;
+}
+.fairy-bulb:hover {
+  transform: scale(1.38) translateY(2px);
+  box-shadow: 0 0 14px var(--bulb-glow), 0 0 28px var(--bulb-glow);
+  filter: brightness(1.16);
+}
+.fairy-bulb.is-ripple {
+  transform: scale(1.34) translateY(2px);
+  filter: brightness(1.32);
+  box-shadow: 0 0 18px var(--bulb-glow), 0 0 32px var(--bulb-glow);
+}
+.fairy-bulb.is-off {
+  opacity: 0.34;
+  animation: none;
+  box-shadow: none;
+  filter: saturate(0.35);
+}
+
+.fairy-bulb.c-gold  { --bulb-color: #f6c453; --bulb-glow: rgba(246, 196, 83, 0.72); }
+.fairy-bulb.c-red   { --bulb-color: #e5484d; --bulb-glow: rgba(229, 72, 77, 0.68); }
+.fairy-bulb.c-green { --bulb-color: #2fb370; --bulb-glow: rgba(47, 179, 112, 0.68); }
+.fairy-bulb.c-ivory { --bulb-color: #fff3cc; --bulb-glow: rgba(246, 204, 110, 0.75); }
+
+@keyframes bulbTwinkle {
+  0%, 100% { opacity: 1; filter: brightness(1); }
+  50% { opacity: 0.72; filter: brightness(0.88); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fairy-bulb, .holiday-star { animation: none !important; }
 }
 
 /* ===== Citation banner & pulse highlight ===== */
