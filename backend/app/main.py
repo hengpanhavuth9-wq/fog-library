@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import math
 import re
 import shutil
 import sqlite3
@@ -23,25 +25,30 @@ from .auth import (
     create_guest_session,
     extract_bearer_token,
     login_user,
+    prune_expired_sessions,
     register_user,
     resolve_user_from_token,
     utc_now_iso,
 )
 from .config import settings, FRONTEND_DIR, DATA_DIR
 from .db import db_session, init_db
+from .gutenberg import parse_metadata, split_gutenberg_book
 from .gutenberg_images import import_illustrations_for_book
-from .rag.chatbot import _extract_books_from_text, classify_user_intent, stream_chat_turn
+from .rag.chatbot import _extract_books_from_text, classify_user_intent, prepare_chat_turn, stream_chat_turn
 from .rag.chunker import detect_image_ext, extract_file_with_images, make_summary, split_into_chapters
 from .rag.embeddings import embedding_engine
 from .rag.generator import detect_ollama, generate_answer, stream_answer
 from .rag.retriever import get_user_progress_map, search_library
 from .seed import index_chapter_chunks, seed_database
 
+MAX_BOOK_UPLOAD_BYTES = 50 * 1024 * 1024
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
     with db_session() as conn:
+        prune_expired_sessions(conn)
         seed_database(conn)
         embedding_engine.ensure_corpus_embeddings(conn)
     yield
@@ -491,10 +498,14 @@ async def upload_book(
     raw_bytes = await file.read()
     if not raw_bytes:
         raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(raw_bytes) > MAX_BOOK_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Uploaded file exceeds the 50 MB limit.")
     try:
         text, extracted_images = extract_file_with_images(file.filename or "book.txt", raw_bytes)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not read uploaded file: {exc}") from exc
 
     clean_title = title.strip() or re.sub(r"\.[^.]+$", "", file.filename or "Uploaded Book")
     parsed_chapters = split_into_chapters(text, fallback_title=clean_title)
@@ -656,20 +667,21 @@ def list_chapters(
         (book_id,),
     ).fetchall()
     cur_chap, shield_on = progress_map.get(book_id, (0, False))
-    return {
-        "chapters": [
+    chapters_out = []
+    for r in rows:
+        unlocked = (not shield_on) or (r["chapter_number"] <= cur_chap)
+        chapters_out.append(
             {
                 "id": r["id"],
                 "book_id": r["book_id"],
                 "chapter_number": r["chapter_number"],
                 "title": r["title"],
-                "summary": r["summary"],
+                "summary": r["summary"] if unlocked else "Locked behind your reading bookmark.",
                 "word_count": r["word_count"],
-                "unlocked": (not shield_on) or (r["chapter_number"] <= cur_chap),
+                "unlocked": unlocked,
             }
-            for r in rows
-        ]
-    }
+        )
+    return {"chapters": chapters_out}
 
 
 @app.get("/api/books/{book_id}/chapters/{chapter_id}")
@@ -692,7 +704,7 @@ def get_chapter(
         raise HTTPException(status_code=404, detail="Chapter not found.")
 
     progress_map = get_user_progress_map(conn, user["id"] if user else None)
-    cur_chap, shield_on = progress_map.get(book_id, (999999, True))
+    cur_chap, shield_on = progress_map.get(book_id, (0, False))
     locked = shield_on and (row["chapter_number"] > cur_chap)
 
     siblings = conn.execute(
@@ -847,8 +859,19 @@ def delete_chapter(book_id: str, chapter_id: str, conn: sqlite3.Connection = Dep
     ).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Chapter not found.")
+    img_rows = conn.execute(
+        "SELECT image_url FROM chapter_images WHERE book_id = ? AND chapter_id = ?",
+        (book_id, chapter_id),
+    ).fetchall()
     conn.execute("DELETE FROM chunks_fts WHERE chapter_id = ?", (chapter_id,))
     conn.execute("DELETE FROM chapters WHERE id = ?", (chapter_id,))
+    media_root = _get_media_dir().resolve()
+    for ir in img_rows:
+        rel = str(ir["image_url"] or "")
+        if rel.startswith("/media/"):
+            candidate = (media_root / rel[len("/media/") :]).resolve()
+            if candidate.is_relative_to(media_root) and candidate.is_file():
+                candidate.unlink(missing_ok=True)
     embedding_engine.invalidate_cache()
     return {"deleted": True, "chapter_id": chapter_id}
 
@@ -886,7 +909,8 @@ async def upload_chapter_image(
     fname = f"{img_id}.{ext}"
     (book_media_dir / fname).write_bytes(raw_bytes)
     image_url = f"/media/{book_id}/{fname}"
-    clamped_ratio = max(0.0, min(1.0, float(placement_ratio)))
+    raw_ratio = float(placement_ratio)
+    clamped_ratio = 1.0 if not math.isfinite(raw_ratio) else max(0.0, min(1.0, raw_ratio))
     max_sort = conn.execute(
         "SELECT COALESCE(MAX(sort_order), -1) FROM chapter_images WHERE chapter_id = ?",
         (chapter_id,),
@@ -1021,6 +1045,33 @@ def recent_reading(
         """
     ).fetchall()
 
+    # Batch-fetch first chapter for every book (1 query instead of N)
+    first_chapters: dict[str, sqlite3.Row] = {}
+    for cr in conn.execute(
+        """
+        SELECT c.book_id, c.id, c.chapter_number, c.title
+        FROM chapters c
+        INNER JOIN (
+            SELECT book_id, MIN(chapter_number) AS min_ch
+            FROM chapters
+            GROUP BY book_id
+        ) m ON c.book_id = m.book_id AND c.chapter_number = m.min_ch
+        """
+    ).fetchall():
+        first_chapters[cr["book_id"]] = cr
+
+    # Batch-fetch last-read chapters (1 query instead of N)
+    last_chap_ids = list({cid for cid, _ in prog_rows.values() if cid})
+    last_chapters_by_id: dict[str, sqlite3.Row] = {}
+    for s0 in range(0, len(last_chap_ids), 400):
+        part = last_chap_ids[s0 : s0 + 400]
+        marks = ",".join("?" * len(part))
+        for cr in conn.execute(
+            f"SELECT id, book_id, chapter_number, title FROM chapters WHERE id IN ({marks})",
+            part,
+        ).fetchall():
+            last_chapters_by_id[cr["id"]] = cr
+
     items = []
     for b in books:
         bid = b["id"]
@@ -1029,18 +1080,12 @@ def recent_reading(
         cur_chap = min(cur_chap, chap_count)
         last_cid, last_at = prog_rows.get(bid, (None, None))
 
-        target_chap = None
-        if last_cid:
-            target_chap = conn.execute(
-                "SELECT id, chapter_number, title FROM chapters WHERE id = ? AND book_id = ?",
-                (last_cid, bid),
-            ).fetchone()
-        if not target_chap:
+        target_chap = last_chapters_by_id.get(last_cid) if last_cid else None
+        if target_chap is not None and target_chap["book_id"] != bid:
+            target_chap = None
+        if target_chap is None:
             # Unread books always start at Chapter 1
-            target_chap = conn.execute(
-                "SELECT id, chapter_number, title FROM chapters WHERE book_id = ? ORDER BY chapter_number ASC LIMIT 1",
-                (bid,),
-            ).fetchone()
+            target_chap = first_chapters.get(bid)
 
         items.append(
             {
@@ -1079,12 +1124,14 @@ async def import_gutenberg(
         f"https://www.gutenberg.org/files/{gid}/{gid}-0.txt",
     ]
     raw_text = ""
+    source_url = urls[0]
     async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=5.0), follow_redirects=True) as client:
         for url in urls:
             try:
                 resp = await client.get(url)
                 if resp.status_code == 200 and len(resp.text) > 200:
                     raw_text = resp.text
+                    source_url = url
                     break
             except Exception:
                 continue
@@ -1095,26 +1142,15 @@ async def import_gutenberg(
             detail=f"Could not download Project Gutenberg text for ID {gid}. Check your internet connection or ID.",
         )
 
-    # Trim Project Gutenberg boilerplate header/footer when markers exist
-    start_m = re.search(r"\*\*\*\s*START OF (?:THE|THIS) PROJECT GUTENBERG EBOOK.*?\*\*\*", raw_text, re.IGNORECASE)
-    end_m = re.search(r"\*\*\*\s*END OF (?:THE|THIS) PROJECT GUTENBERG EBOOK.*", raw_text, re.IGNORECASE)
-    body = raw_text[start_m.end() : end_m.start() if end_m else len(raw_text)].strip() if start_m else raw_text
-
-    clean_title = payload.title.strip()
-    if not clean_title:
-        m_title = re.search(r"^Title:\s*(.+)$", raw_text[:4000], re.MULTILINE)
-        clean_title = m_title.group(1).strip() if m_title else f"Gutenberg Book #{gid}"
+    meta = parse_metadata(raw_text)
+    clean_title = payload.title.strip() or meta.get("title") or f"Gutenberg Book #{gid}"
     clean_author = payload.author.strip()
     if clean_author == "Project Gutenberg Author":
-        m_auth = re.search(r"^Author:\s*(.+)$", raw_text[:4000], re.MULTILINE)
-        if m_auth:
-            clean_author = m_auth.group(1).strip()
+        clean_author = meta.get("author") or clean_author
 
-    parsed_chapters = split_into_chapters(body[:450000], fallback_title=clean_title)
+    parsed_chapters = await asyncio.to_thread(split_gutenberg_book, raw_text)
     if not parsed_chapters:
         raise HTTPException(status_code=400, detail="No chapters could be parsed from Gutenberg text.")
-    # Cap chapters at 40 for snappy SQLite & browser performance
-    parsed_chapters = parsed_chapters[:40]
 
     book_id = f"book_{uuid.uuid4().hex[:10]}"
     now = utc_now_iso()
@@ -1124,8 +1160,8 @@ async def import_gutenberg(
         INSERT INTO books (
             id, slug, title, author, subtitle, genre, cover_accent, description,
             is_seed, has_pathway, pathway_json, suggested_questions_json,
-            default_bookmark, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, '#3b5998', ?, 0, 1, '[]', ?, ?, ?)
+            default_bookmark, source_url, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, '#3b5998', ?, 0, 1, '[]', ?, ?, ?, ?)
         """,
         (
             book_id,
@@ -1137,6 +1173,7 @@ async def import_gutenberg(
             desc,
             json.dumps([f"Summarize Chapter 1 of {clean_title}.", f"Who are the main figures in {clean_title}?"]),
             None,
+            source_url,
             now,
         ),
     )
@@ -1144,13 +1181,14 @@ async def import_gutenberg(
     total_chunks = 0
     for ch in parsed_chapters:
         chap_id = f"{book_id}_ch{ch.chapter_number}_{uuid.uuid4().hex[:4]}"
+        chap_summary = make_summary(ch.content)
         conn.execute(
             """
             INSERT INTO chapters (
                 id, book_id, chapter_number, title, summary, content, word_count, created_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (chap_id, book_id, ch.chapter_number, ch.title, ch.summary, ch.content, ch.word_count, now),
+            (chap_id, book_id, ch.chapter_number, ch.title, chap_summary, ch.content, ch.word_count, now),
         )
         total_chunks += index_chapter_chunks(
             conn,
@@ -1164,12 +1202,12 @@ async def import_gutenberg(
 
     embedding_engine.ensure_corpus_embeddings(conn)
 
-    # Best-effort fetch cover + real illustrations for newly imported Gutenberg editions
+    # Best-effort async fetch cover + real illustrations for newly imported Gutenberg editions
+    cover_path = COVERS_DIR / f"pg{gid}.jpg"
     try:
-        cover_path = COVERS_DIR / f"pg{gid}.jpg"
         if not cover_path.exists():
-            with httpx.Client(timeout=httpx.Timeout(10.0, connect=4.0), follow_redirects=True) as c_client:
-                cr = c_client.get(f"https://www.gutenberg.org/cache/epub/{gid}/pg{gid}.cover.medium.jpg")
+            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0, connect=4.0), follow_redirects=True) as c_client:
+                cr = await c_client.get(f"https://www.gutenberg.org/cache/epub/{gid}/pg{gid}.cover.medium.jpg")
                 if cr.status_code == 200 and len(cr.content) > 1000 and cr.headers.get("content-type", "").startswith("image"):
                     cover_path.write_bytes(cr.content)
         if cover_path.exists():
@@ -1179,13 +1217,21 @@ async def import_gutenberg(
 
     images_imported = 0
     try:
-        images_imported = import_illustrations_for_book(
-            conn,
-            book_id=book_id,
-            gid=gid,
-            media_root=_get_media_dir(),
-            cache_dir=Path(config.settings.db_path).parent / "gutenberg_cache",
-        )
+        conn.commit()
+        cache_dir = Path(config.settings.db_path).parent / "gutenberg_cache"
+        media_root = _get_media_dir()
+
+        def _import_imgs() -> int:
+            with db_session() as img_conn:
+                return import_illustrations_for_book(
+                    img_conn,
+                    book_id=book_id,
+                    gid=gid,
+                    media_root=media_root,
+                    cache_dir=cache_dir,
+                )
+
+        images_imported = await asyncio.to_thread(_import_imgs)
     except Exception:
         images_imported = 0
 
@@ -1713,15 +1759,17 @@ async def stream_conversation_message(
     async def event_stream():
         captured_hits: list[dict] = []
         captured_trace: dict = {}
+        effective_scope_lbl = scope_lbl
         used_provider = "extractive"
         used_model = None
         used_intent = "book_rag"
         total_ms = 0.0
         tokens: list[str] = []
 
-        with db_session() as stream_conn:
-            async for ev_type, ev_data in stream_chat_turn(
-                conn=stream_conn,
+        # Run all SQLite / RAG retrieval in a short-lived session and close it before LLM streaming
+        with db_session() as prep_conn:
+            prepared = prepare_chat_turn(
+                conn=prep_conn,
                 user_id=user["id"],
                 user_message=payload.message.strip(),
                 history=history,
@@ -1729,35 +1777,50 @@ async def stream_conversation_message(
                 book_id=payload.book_id or None,
                 chapter_id=payload.chapter_id or None,
                 scope_label=scope_lbl,
-                language=payload.language,
                 mode=payload.mode,
                 top_k=payload.top_k,
-                requested_provider=payload.provider,
-                ollama_base_url=payload.ollama_base_url,
-                ollama_model=payload.ollama_model,
-                gemini_api_key=payload.gemini_api_key,
-                openai_api_key=payload.openai_api_key,
-            ):
-                if ev_type == "trace":
-                    captured_hits = ev_data.get("hits") or []
-                    captured_trace = ev_data.get("trace") or {}
-                    used_intent = ev_data.get("intent", "book_rag")
-                    ev_data["conversation_title"] = new_title
-                    yield f"event: trace\ndata: {json.dumps(ev_data)}\n\n"
-                elif ev_type == "meta":
-                    used_provider = ev_data.get("provider", "extractive")
-                    used_model = ev_data.get("model")
-                    used_intent = ev_data.get("intent", used_intent)
-                    yield f"event: meta\ndata: {json.dumps(ev_data)}\n\n"
-                elif ev_type == "token":
-                    tok = ev_data.get("text", "")
-                    tokens.append(tok)
-                    yield f"event: token\ndata: {json.dumps({'text': tok})}\n\n"
-                elif ev_type == "done":
-                    total_ms = float(ev_data.get("total_ms", 0.0))
-                    used_provider = ev_data.get("provider", used_provider)
-                    used_model = ev_data.get("model", used_model)
-                    used_intent = ev_data.get("intent", used_intent)
+            )
+
+        async for ev_type, ev_data in stream_chat_turn(
+            conn=None,
+            user_id=user["id"],
+            user_message=payload.message.strip(),
+            history=history,
+            books=books_list,
+            book_id=payload.book_id or None,
+            chapter_id=payload.chapter_id or None,
+            scope_label=scope_lbl,
+            language=payload.language,
+            mode=payload.mode,
+            top_k=payload.top_k,
+            requested_provider=payload.provider,
+            ollama_base_url=payload.ollama_base_url,
+            ollama_model=payload.ollama_model,
+            gemini_api_key=payload.gemini_api_key,
+            openai_api_key=payload.openai_api_key,
+            prepared=prepared,
+        ):
+            if ev_type == "trace":
+                captured_hits = ev_data.get("hits") or []
+                captured_trace = ev_data.get("trace") or {}
+                used_intent = ev_data.get("intent", "book_rag")
+                effective_scope_lbl = ev_data.get("scope_label") or scope_lbl
+                ev_data["conversation_title"] = new_title
+                yield f"event: trace\ndata: {json.dumps(ev_data)}\n\n"
+            elif ev_type == "meta":
+                used_provider = ev_data.get("provider", "extractive")
+                used_model = ev_data.get("model")
+                used_intent = ev_data.get("intent", used_intent)
+                yield f"event: meta\ndata: {json.dumps(ev_data)}\n\n"
+            elif ev_type == "token":
+                tok = ev_data.get("text", "")
+                tokens.append(tok)
+                yield f"event: token\ndata: {json.dumps({'text': tok})}\n\n"
+            elif ev_type == "done":
+                total_ms = float(ev_data.get("total_ms", 0.0))
+                used_provider = ev_data.get("provider", used_provider)
+                used_model = ev_data.get("model", used_model)
+                used_intent = ev_data.get("intent", used_intent)
 
         full_answer = "".join(tokens).strip()
         done_ts = utc_now_iso()
@@ -1777,7 +1840,7 @@ async def stream_conversation_message(
                     used_intent,
                     used_provider,
                     used_model,
-                    scope_lbl,
+                    effective_scope_lbl,
                     json.dumps(captured_hits),
                     json.dumps(captured_trace),
                     round(total_ms, 2),

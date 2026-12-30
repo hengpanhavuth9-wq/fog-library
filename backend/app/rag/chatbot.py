@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import sqlite3
 import time
@@ -17,6 +18,8 @@ from .generator import (
     synthesize_extractive_answer,
 )
 from .retriever import search_library
+
+logger = logging.getLogger("fog_library.chatbot")
 
 PROGRESS_PATTERNS = re.compile(
     r"("
@@ -539,7 +542,7 @@ def _architecture_label(provider_label: str) -> str:
     return "Hybrid RAG + Extractive"
 
 
-async def stream_chat_turn(
+def prepare_chat_turn(
     conn: sqlite3.Connection,
     user_id: str | None,
     user_message: str,
@@ -548,17 +551,10 @@ async def stream_chat_turn(
     book_id: str | None,
     chapter_id: str | None,
     scope_label: str,
-    language: str = "English",
     mode: str = "hybrid",
     top_k: int = 6,
-    requested_provider: str = "auto",
-    ollama_base_url: str | None = None,
-    ollama_model: str | None = None,
-    gemini_api_key: str | None = None,
-    openai_api_key: str | None = None,
-) -> AsyncIterator[tuple[str, dict]]:
-    """Run intent detection + Spoiler-Safe RAG + Transformer streaming response."""
-    t0 = time.perf_counter()
+) -> dict:
+    """Run all synchronous SQLite/RAG retrieval work before opening any async LLM stream."""
     intent, detected_book = classify_user_intent(user_message, books, book_id)
     referenced_books = _resolve_referenced_books(user_message, history, books, book_id)
     if not detected_book and len(referenced_books) == 1:
@@ -631,6 +627,62 @@ async def stream_chat_turn(
                     h["citation"] = f"C{idx}"
                 search_res["hits"] = combined[:top_k]
 
+    return {
+        "intent": intent,
+        "target_book": target_book,
+        "referenced_books": referenced_books,
+        "progress_summary": progress_summary,
+        "search_res": search_res,
+        "discovery_matches": discovery_matches,
+        "effective_scope_label": effective_scope_label,
+    }
+
+
+async def stream_chat_turn(
+    conn: sqlite3.Connection | None,
+    user_id: str | None,
+    user_message: str,
+    history: list[dict],
+    books: list[dict],
+    book_id: str | None,
+    chapter_id: str | None,
+    scope_label: str,
+    language: str = "English",
+    mode: str = "hybrid",
+    top_k: int = 6,
+    requested_provider: str = "auto",
+    ollama_base_url: str | None = None,
+    ollama_model: str | None = None,
+    gemini_api_key: str | None = None,
+    openai_api_key: str | None = None,
+    prepared: dict | None = None,
+) -> AsyncIterator[tuple[str, dict]]:
+    """Run intent detection + Spoiler-Safe RAG + LLM streaming response without holding DB open."""
+    t0 = time.perf_counter()
+    if prepared is None:
+        if conn is None:
+            raise ValueError("Either conn or prepared must be supplied to stream_chat_turn.")
+        prepared = prepare_chat_turn(
+            conn=conn,
+            user_id=user_id,
+            user_message=user_message,
+            history=history,
+            books=books,
+            book_id=book_id,
+            chapter_id=chapter_id,
+            scope_label=scope_label,
+            mode=mode,
+            top_k=top_k,
+        )
+
+    intent = prepared["intent"]
+    target_book = prepared["target_book"]
+    referenced_books = prepared["referenced_books"]
+    progress_summary = prepared["progress_summary"]
+    search_res = prepared["search_res"]
+    discovery_matches = prepared["discovery_matches"]
+    effective_scope_label = prepared["effective_scope_label"]
+
     yield "trace", {
         "intent": intent,
         "scope_label": effective_scope_label,
@@ -682,7 +734,8 @@ async def stream_chat_turn(
                 elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
                 yield "done", {"provider": prov_label, "model": model, "intent": intent, "total_ms": elapsed}
                 return
-        except Exception:
+        except Exception as exc:
+            logger.warning("Chat streaming provider ollama (%s) failed: %s", model, exc)
             if emitted:
                 elapsed = round((time.perf_counter() - t0) * 1000.0, 2)
                 yield "done", {"provider": prov_label, "model": model, "intent": intent, "total_ms": elapsed}
@@ -697,7 +750,8 @@ async def stream_chat_turn(
             text = await _call_gemini(messages, key, model or settings.gemini_model)
             if text:
                 used_provider = f"gemini ({model or settings.gemini_model})"
-        except Exception:
+        except Exception as exc:
+            logger.warning("Chat provider gemini failed: %s", exc)
             text = ""
     elif provider == "openai":
         try:
@@ -707,7 +761,8 @@ async def stream_chat_turn(
             )
             if text:
                 used_provider = f"openai ({model or settings.openai_model})"
-        except Exception:
+        except Exception as exc:
+            logger.warning("Chat provider openai failed: %s", exc)
             text = ""
 
     if not text:

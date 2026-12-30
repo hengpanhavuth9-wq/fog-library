@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import AsyncIterator
 
@@ -10,6 +11,8 @@ import httpx
 
 from ..config import settings
 from .retriever import extract_query_tokens
+
+logger = logging.getLogger("fog_library.generator")
 
 
 EMBEDDING_MODEL_MARKERS = (
@@ -304,18 +307,36 @@ async def _call_gemini(
     api_key: str,
     model: str,
 ) -> str:
-    system_text = "\n".join(m["content"] for m in messages if m["role"] == "system")
-    user_text = "\n".join(m["content"] for m in messages if m["role"] == "user")
+    system_text = "\n".join(m["content"] for m in messages if m["role"] == "system" and m.get("content")).strip()
+    contents: list[dict] = []
+    for m in messages:
+        role = m.get("role")
+        text = (m.get("content") or "").strip()
+        if role not in ("user", "assistant") or not text:
+            continue
+        gem_role = "model" if role == "assistant" else "user"
+        if not contents and gem_role == "model":
+            continue
+        if contents and contents[-1]["role"] == gem_role:
+            contents[-1]["parts"][0]["text"] += f"\n\n{text}"
+        else:
+            contents.append({"role": gem_role, "parts": [{"text": text}]})
+    if not contents:
+        return ""
+
+    payload: dict = {
+        "contents": contents,
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 1024},
+    }
+    if system_text:
+        payload["system_instruction"] = {"parts": [{"text": system_text}]}
+
     endpoint = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=5.0)) as client:
         resp = await client.post(
             endpoint,
             params={"key": api_key},
-            json={
-                "system_instruction": {"parts": [{"text": system_text}]},
-                "contents": [{"role": "user", "parts": [{"text": user_text}]}],
-                "generationConfig": {"temperature": 0.2, "maxOutputTokens": 400},
-            },
+            json=payload,
         )
         resp.raise_for_status()
         data = resp.json()
@@ -340,7 +361,7 @@ async def _call_openai(
                 "model": model,
                 "messages": messages,
                 "temperature": 0.2,
-                "max_tokens": 400,
+                "max_tokens": 1024,
             },
         )
         resp.raise_for_status()
@@ -406,8 +427,8 @@ async def generate_answer(
             )
             if text:
                 return text, f"openai ({model or settings.openai_model})", model
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.warning("LLM provider %s failed: %s", provider, exc)
 
     return (
         synthesize_extractive_answer(query, hits, trace, language, scope_label),
@@ -446,8 +467,8 @@ async def stream_answer(
         openai_api_key=openai_api_key,
     )
 
+    messages = build_rag_prompt(query, hits, catalog_hits, language, scope_label)
     if provider == "ollama" and model:
-        messages = build_rag_prompt(query, hits, catalog_hits, language, scope_label)
         emitted = False
         try:
             yield "meta", {"provider": f"ollama ({model})", "model": model}
@@ -458,21 +479,42 @@ async def stream_answer(
                 yield "token", {"text": tok}
             if emitted:
                 return
-        except Exception:
+        except Exception as exc:
+            logger.warning("LLM streaming provider ollama (%s) failed: %s", model, exc)
             if emitted:
                 return
+        text = synthesize_extractive_answer(query, hits, trace, language, scope_label)
+        used_provider, used_model = "extractive (fallback)", None
+    elif provider == "gemini":
+        text = ""
+        used_provider, used_model = "extractive (fallback)", None
+        try:
+            key = gemini_api_key or settings.gemini_api_key
+            text = await _call_gemini(messages, key, model or settings.gemini_model)
+            if text:
+                used_provider, used_model = f"gemini ({model or settings.gemini_model})", model
+        except Exception as exc:
+            logger.warning("LLM provider gemini failed: %s", exc)
+        if not text:
+            text = synthesize_extractive_answer(query, hits, trace, language, scope_label)
+    elif provider == "openai":
+        text = ""
+        used_provider, used_model = "extractive (fallback)", None
+        try:
+            key = openai_api_key or settings.openai_api_key
+            text = await _call_openai(
+                messages, key, settings.openai_base_url, model or settings.openai_model
+            )
+            if text:
+                used_provider, used_model = f"openai ({model or settings.openai_model})", model
+        except Exception as exc:
+            logger.warning("LLM provider openai failed: %s", exc)
+        if not text:
+            text = synthesize_extractive_answer(query, hits, trace, language, scope_label)
+    else:
+        text = synthesize_extractive_answer(query, hits, trace, language, scope_label)
+        used_provider, used_model = "extractive", None
 
-    text, used_provider, used_model = await generate_answer(
-        query=query,
-        search_result=search_result,
-        language=language,
-        scope_label=scope_label,
-        requested_provider=requested_provider,
-        ollama_base_url=ollama_base_url,
-        ollama_model=ollama_model,
-        gemini_api_key=gemini_api_key,
-        openai_api_key=openai_api_key,
-    )
     yield "meta", {"provider": used_provider, "model": used_model}
     # Stream in natural word groups for smooth UI feedback
     words = text.split(" ")

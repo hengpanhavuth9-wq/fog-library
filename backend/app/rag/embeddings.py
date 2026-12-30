@@ -43,7 +43,9 @@ class EmbeddingEngine:
         self._svd: TruncatedSVD | None = None
 
         # In-memory normalized matrix cache
+        self._http_client: httpx.Client | None = None
         self._cache_valid: bool = False
+        self._cache_db_path: str | None = None
         self._chunk_ids: list[str] = []
         self._id_to_row: dict[str, int] = {}
         self._matrix: np.ndarray | None = None
@@ -127,39 +129,61 @@ class EmbeddingEngine:
         logger.info("Loaded Ollama embedding model %s (dim=%d, raw=%d)", matched, target_dim, raw_dim)
         return True
 
+    def _get_ollama_client(self) -> httpx.Client:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.Client(timeout=httpx.Timeout(120.0, connect=5.0))
+        return self._http_client
+
+    def _reset_ollama_client(self) -> None:
+        if self._http_client is not None:
+            try:
+                self._http_client.close()
+            except Exception:
+                pass
+            self._http_client = None
+
+    @staticmethod
+    def _conn_db_key(conn: sqlite3.Connection) -> str:
+        try:
+            row = conn.execute("PRAGMA database_list").fetchone()
+            return str(row["file"] or "") if row else ""
+        except sqlite3.OperationalError:
+            return ""
+
     def _ollama_embed_batch(self, texts: list[str]) -> np.ndarray:
         """Embed texts in sub-batches via Ollama /api/embed with MRL truncation & L2 norm."""
         out_chunks: list[np.ndarray] = []
         base_url = self._ollama_url
         model = self._model_name
-        with httpx.Client(timeout=httpx.Timeout(120.0, connect=5.0)) as client:
-            for start in range(0, len(texts), self.OLLAMA_BATCH_SIZE):
-                sub = [t[: self.OLLAMA_MAX_CHARS] for t in texts[start : start + self.OLLAMA_BATCH_SIZE]]
-                last_exc: Exception | None = None
-                for attempt in range(2):
-                    try:
-                        resp = client.post(
-                            f"{base_url}/api/embed",
-                            json={"model": model, "input": sub},
+        for start in range(0, len(texts), self.OLLAMA_BATCH_SIZE):
+            sub = [t[: self.OLLAMA_MAX_CHARS] for t in texts[start : start + self.OLLAMA_BATCH_SIZE]]
+            last_exc: Exception | None = None
+            for attempt in range(2):
+                try:
+                    client = self._get_ollama_client()
+                    resp = client.post(
+                        f"{base_url}/api/embed",
+                        json={"model": model, "input": sub},
+                    )
+                    resp.raise_for_status()
+                    embs = resp.json().get("embeddings") or []
+                    if len(embs) != len(sub):
+                        raise RuntimeError(
+                            f"Ollama /api/embed returned {len(embs)} embeddings for {len(sub)} inputs."
                         )
-                        resp.raise_for_status()
-                        embs = resp.json().get("embeddings") or []
-                        if len(embs) != len(sub):
-                            raise RuntimeError(
-                                f"Ollama /api/embed returned {len(embs)} embeddings for {len(sub)} inputs."
-                            )
-                        arr = np.asarray(embs, dtype=np.float32)
-                        if arr.shape[1] > self._dimension:
-                            arr = arr[:, : self._dimension]
-                        out_chunks.append(_l2_normalize(arr))
-                        last_exc = None
-                        break
-                    except Exception as exc:
-                        last_exc = exc
-                        if attempt == 0:
-                            time.sleep(0.5)
-                if last_exc is not None:
-                    raise last_exc
+                    arr = np.asarray(embs, dtype=np.float32)
+                    if arr.shape[1] > self._dimension:
+                        arr = arr[:, : self._dimension]
+                    out_chunks.append(_l2_normalize(arr))
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    self._reset_ollama_client()
+                    if attempt == 0:
+                        time.sleep(0.3)
+            if last_exc is not None:
+                raise last_exc
         if not out_chunks:
             return np.zeros((0, self._dimension), dtype=np.float32)
         return np.vstack(out_chunks).astype(np.float32)
@@ -290,6 +314,7 @@ class EmbeddingEngine:
     def invalidate_cache(self) -> None:
         with self._lock:
             self._cache_valid = False
+            self._cache_db_path = None
             self._chunk_ids = []
             self._id_to_row = {}
             self._matrix = None
@@ -386,6 +411,19 @@ class EmbeddingEngine:
         commit_every: int = 0,
     ) -> None:
         with self._lock:
+            db_key = self._conn_db_key(conn)
+            if (
+                not force_reembed
+                and self._cache_valid
+                and self._backend_kind is not None
+                and progress is None
+                and self._cache_db_path == db_key
+            ):
+                total_fast = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
+                sig_ok = (self._backend_kind != "tfidf_svd") or (self._meta_sig(conn) == self._signature)
+                if total_fast == len(self._chunk_ids) and sig_ok:
+                    return
+
             total = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
             if not total:
                 self.initialize([])
@@ -471,6 +509,7 @@ class EmbeddingEngine:
             self.invalidate_cache()
 
     def _load_cache(self, conn: sqlite3.Connection) -> None:
+        db_key = self._conn_db_key(conn)
         rows = conn.execute(
             "SELECT id, embedding FROM chunks WHERE embedding IS NOT NULL ORDER BY book_id, chapter_number, chunk_index"
         ).fetchall()
@@ -478,26 +517,35 @@ class EmbeddingEngine:
             self._chunk_ids = []
             self._id_to_row = {}
             self._matrix = np.zeros((0, self._dimension), dtype=np.float32)
+            self._cache_db_path = db_key
             self._cache_valid = True
             return
 
         expected_bytes = self._dimension * 4
         valid_ids: list[str] = []
-        vecs: list[np.ndarray] = []
+        valid_blobs: list[bytes] = []
         for r in rows:
             blob = r["embedding"]
             if blob and len(blob) == expected_bytes:
                 valid_ids.append(r["id"])
-                vecs.append(np.frombuffer(blob, dtype=np.float32))
+                valid_blobs.append(blob)
 
-        if not vecs:
+        if not valid_blobs:
             self._chunk_ids = []
             self._id_to_row = {}
             self._matrix = np.zeros((0, self._dimension), dtype=np.float32)
         else:
+            n = len(valid_blobs)
+            mat = np.empty((n, self._dimension), dtype=np.float32)
+            for i, blob in enumerate(valid_blobs):
+                mat[i] = np.frombuffer(blob, dtype=np.float32)
+            norms = np.linalg.norm(mat, axis=1, keepdims=True)
+            norms[norms == 0.0] = 1.0
+            mat /= norms
             self._chunk_ids = valid_ids
             self._id_to_row = {cid: idx for idx, cid in enumerate(valid_ids)}
-            self._matrix = _l2_normalize(np.vstack(vecs))
+            self._matrix = mat
+        self._cache_db_path = db_key
         self._cache_valid = True
 
     def score_subset(
@@ -509,12 +557,23 @@ class EmbeddingEngine:
         if not eligible_chunk_ids:
             return {}
         with self._lock:
-            if not self._cache_valid:
+            db_key = self._conn_db_key(conn)
+            if not self._cache_valid or self._cache_db_path != db_key:
                 self._load_cache(conn)
             if self._matrix is None or self._matrix.shape[0] == 0:
                 return {}
 
-            q_vec = self.embed_query(query)
+            try:
+                q_vec = self.embed_query(query)
+            except Exception as exc:
+                logger.warning(
+                    "Query embedding failed (%s); falling back to lexical search: %s",
+                    self._model_name,
+                    exc,
+                )
+                return {}
+
+            total_rows = self._matrix.shape[0]
             row_indices: list[int] = []
             matched_ids: list[str] = []
             for cid in eligible_chunk_ids:
@@ -525,6 +584,11 @@ class EmbeddingEngine:
 
             if not row_indices:
                 return {}
+
+            if len(row_indices) > total_rows // 2:
+                # Zero-copy full matmul (avoids copying ~96 MB self._matrix on unscoped/wide queries)
+                full_sims = self._matrix @ q_vec
+                return {matched_ids[i]: float(max(0.0, full_sims[row_indices[i]])) for i in range(len(matched_ids))}
 
             sub_mat = self._matrix[row_indices]
             sims = sub_mat @ q_vec

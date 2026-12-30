@@ -828,3 +828,183 @@ def test_short_chat_title_generation(client: TestClient):
 
     t4 = _make_short_chat_title("Why does Victor abandon his creature?", books)
     assert len(t4) <= 26 and "Victor" in t4
+
+
+def test_locked_chapter_summary_masked_in_chapter_list(client: TestClient):
+    headers = _auth_headers(client)
+    # Default bookmark for LotM is Chapter 2
+    resp = client.get("/api/books/book_lotm_v1/chapters", headers=headers)
+    assert resp.status_code == 200
+    chapters = resp.json()["chapters"]
+    locked = [c for c in chapters if not c["unlocked"]]
+    assert locked
+    for c in locked:
+        assert c["summary"] == "Locked behind your reading bookmark."
+
+    # Unlock through chapter 7 and verify summary is no longer masked
+    prog = client.put(
+        "/api/books/book_lotm_v1/progress",
+        json={"current_chapter": 7, "spoiler_shield_enabled": True},
+        headers=headers,
+    )
+    assert prog.status_code == 200
+    resp2 = client.get("/api/books/book_lotm_v1/chapters", headers=headers)
+    assert resp2.status_code == 200
+    ch7 = next(c for c in resp2.json()["chapters"] if c["chapter_number"] == 7)
+    assert ch7["unlocked"] is True
+    assert ch7["summary"] != "Locked behind your reading bookmark."
+
+
+def test_delete_chapter_cleans_up_image_files(client: TestClient):
+    import base64
+
+    headers = _auth_headers(client)
+    sample_md = b"# Chapter 1: First\nHello world.\n\n# Chapter 2: Second\nAnother chapter with image.\n"
+    up = client.post(
+        "/api/books/upload",
+        files={"file": ("img_cleanup.md", sample_md, "text/markdown")},
+        data={"title": "Cleanup Test Book"},
+        headers=headers,
+    )
+    assert up.status_code == 201
+    book_id = up.json()["book_id"]
+
+    chs = client.get(f"/api/books/{book_id}/chapters", headers=headers).json()["chapters"]
+    ch2_id = chs[1]["id"]
+    tiny_png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    )
+    img_res = client.post(
+        f"/api/books/{book_id}/chapters/{ch2_id}/images",
+        files={"file": ("dot.png", tiny_png, "image/png")},
+        data={"caption": "Cleanup dot", "placement_ratio": "0.5"},
+        headers=headers,
+    )
+    assert img_res.status_code == 201
+    rel_url = img_res.json()["image"]["image_url"]
+    disk_path = Path(config.settings.db_path).parent / "media" / rel_url.removeprefix("/media/")
+    assert disk_path.exists()
+
+    del_res = client.delete(f"/api/books/{book_id}/chapters/{ch2_id}", headers=headers)
+    assert del_res.status_code == 200
+    assert not disk_path.exists()
+
+
+def test_corrupt_pdf_upload_returns_400_and_invalid_placement_ratio(client: TestClient):
+    import base64
+
+    headers = _auth_headers(client)
+    bad_pdf = client.post(
+        "/api/books/upload",
+        files={"file": ("broken.pdf", b"not-a-real-pdf-header-garbage", "application/pdf")},
+        data={"title": "Broken PDF"},
+        headers=headers,
+    )
+    assert bad_pdf.status_code == 400
+
+    chs = client.get("/api/books/book_art_of_war/chapters", headers=headers).json()["chapters"]
+    ch1_id = chs[0]["id"]
+    tiny_png = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    )
+    img_res = client.post(
+        f"/api/books/book_art_of_war/chapters/{ch1_id}/images",
+        files={"file": ("nan.png", tiny_png, "image/png")},
+        data={"caption": "NaN ratio", "placement_ratio": "nan"},
+        headers=headers,
+    )
+    assert img_res.status_code == 201
+    assert img_res.json()["image"]["placement_ratio"] == 1.0
+
+
+def test_fts5_lexical_title_boost_and_spoiler_shield(client: TestClient):
+    headers = _auth_headers(client)
+    res = client.get(
+        "/api/search",
+        params={"q": "Crimson", "book_id": "book_lotm_v1", "mode": "lexical"},
+        headers=headers,
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["hits"]
+    assert all(h["chapter_number"] <= 2 for h in data["hits"])
+    assert all(h["bm25_score"] > 0 for h in data["hits"])
+
+
+def test_ollama_embed_runtime_failure_falls_back_to_lexical(client: TestClient, monkeypatch: pytest.MonkeyPatch):
+    import httpx
+
+    headers = _auth_headers(client)
+
+    def _boom(_query: str):
+        raise httpx.ConnectError("Ollama offline")
+
+    monkeypatch.setattr(embedding_engine, "embed_query", _boom)
+    res = client.get(
+        "/api/search",
+        params={"q": "Reciprocal Rank Fusion BM25", "mode": "hybrid"},
+        headers=headers,
+    )
+    assert res.status_code == 200
+    hits = res.json()["hits"]
+    assert hits
+    assert any(h["bm25_score"] > 0 for h in hits)
+    assert all(h["vector_score"] == 0.0 for h in hits)
+
+
+def test_gemini_multiturn_payload_preserves_assistant_turns(monkeypatch: pytest.MonkeyPatch):
+    import asyncio
+    import httpx
+    from backend.app.rag.generator import _call_gemini
+
+    captured: dict = {}
+
+    class _FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"candidates": [{"content": {"parts": [{"text": "Grounded reply."}]}}]}
+
+    async def _fake_post(self, url, params=None, json=None, **kwargs):
+        captured["url"] = url
+        captured["json"] = json
+        return _FakeResp()
+
+    monkeypatch.setattr(httpx.AsyncClient, "post", _fake_post)
+    out = asyncio.run(
+        _call_gemini(
+            messages=[
+                {"role": "system", "content": "Be spoiler-safe."},
+                {"role": "user", "content": "Recommend a fantasy book."},
+                {"role": "assistant", "content": "Try The Jungle Book."},
+                {"role": "user", "content": "Who is the main character?"},
+            ],
+            api_key="test-key",
+            model="gemini-2.5-flash",
+        )
+    )
+    assert out == "Grounded reply."
+    contents = captured["json"]["contents"]
+    assert [c["role"] for c in contents] == ["user", "model", "user"]
+    assert contents[1]["parts"][0]["text"] == "Try The Jungle Book."
+    assert captured["json"]["generationConfig"]["maxOutputTokens"] >= 1024
+
+
+def test_recent_reading_batched_query(client: TestClient):
+    headers = _auth_headers(client)
+    # Open chapter 3 of Art of War
+    chs = client.get("/api/books/book_art_of_war/chapters", headers=headers).json()["chapters"]
+    ch3 = next(c for c in chs if c["chapter_number"] == 3)
+    assert client.get(f"/api/books/book_art_of_war/chapters/{ch3['id']}", headers=headers).status_code == 200
+
+    rec = client.get("/api/reading/recent", headers=headers)
+    assert rec.status_code == 200
+    items = rec.json()["recent"]
+    assert len(items) == 12
+    assert items[0]["book_id"] == "book_art_of_war"
+    assert items[0]["last_chapter_number"] == 3
+
+    unread = next(i for i in items if i["book_id"] == "book_frankenstein")
+    assert unread["last_chapter_number"] == 1
+    assert unread["last_read_at"] is None

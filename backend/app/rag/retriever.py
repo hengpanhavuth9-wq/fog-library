@@ -150,7 +150,7 @@ def search_library(
     eligible_rows: list[sqlite3.Row] = []
     chunk_map_status: list[dict] = []
     for row in all_scope_rows:
-        cur_chap, shield_on = progress_map.get(row["book_id"], (999999, True))
+        cur_chap, shield_on = progress_map.get(row["book_id"], (0, False))
         is_open = True
         if respect_spoilers and shield_on and row["chapter_number"] > cur_chap:
             is_open = False
@@ -184,17 +184,23 @@ def search_library(
             marks = ",".join("?" * len(effective_book_ids))
             fts_clauses.append(f"book_id IN ({marks})")
             fts_params.extend(effective_book_ids)
+        if effective_book_ids and len(effective_book_ids) == 1 and respect_spoilers:
+            cur_chap, shield_on = progress_map.get(effective_book_ids[0], (0, False))
+            if shield_on:
+                fts_clauses.append("CAST(chapter_number AS INTEGER) <= ?")
+                fts_params.append(cur_chap)
         if chapter_id:
             fts_clauses.append("chapter_id = ?")
             fts_params.append(chapter_id)
+        fts_limit = 300 if held_back_count > 0 else 100
         try:
             fts_rows = conn.execute(
                 f"""
-                SELECT chunk_id, bm25(chunks_fts, 2.0, 1.0) AS raw_bm25
+                SELECT chunk_id, bm25(chunks_fts, 0.0, 0.0, 0.0, 0.0, 2.0, 1.0) AS raw_bm25
                 FROM chunks_fts
                 WHERE {' AND '.join(fts_clauses)}
                 ORDER BY raw_bm25 ASC
-                LIMIT 100
+                LIMIT {fts_limit}
                 """,
                 fts_params,
             ).fetchall()
@@ -213,7 +219,12 @@ def search_library(
         vector_scores = embedding_engine.score_subset(conn, query, eligible_ids)
 
     # 4. Ranking & Reciprocal Rank Fusion (RRF)
-    top_vec_ids = [cid for cid, _ in sorted(vector_scores.items(), key=lambda x: x[1], reverse=True)[: max(top_k * 3, 18)]]
+    vec_ranked = sorted(
+        [(cid, sc) for cid, sc in vector_scores.items() if sc > 0.0],
+        key=lambda x: x[1],
+        reverse=True,
+    )
+    top_vec_ids = [cid for cid, _ in vec_ranked[: max(top_k * 3, 18)]]
     need_ids = list(dict.fromkeys(list(bm25_scores.keys()) + top_vec_ids))
     detail_rows: dict[str, sqlite3.Row] = {}
     for s0 in range(0, len(need_ids), 400):
@@ -234,11 +245,6 @@ def search_library(
             detail_rows[dr["id"]] = dr
     eligible_by_id = {cid: detail_rows[cid] for cid in need_ids if cid in detail_rows and cid in eligible_by_id}
 
-    vec_ranked = sorted(
-        [(cid, sc) for cid, sc in vector_scores.items() if sc > 0.0],
-        key=lambda x: x[1],
-        reverse=True,
-    )
     bm25_ranked = sorted(bm25_scores.items(), key=lambda x: x[1], reverse=True)
 
     vec_rank_map = {cid: rank for rank, (cid, _) in enumerate(vec_ranked, start=1)}
@@ -249,9 +255,13 @@ def search_library(
 
     if normalized_mode == "lexical":
         for cid, sc in bm25_ranked:
+            if cid not in eligible_by_id:
+                continue
             scored_items.append((sc, cid))
     elif normalized_mode == "semantic":
         for cid, sc in vec_ranked[: max(top_k * 3, 18)]:
+            if cid not in eligible_by_id:
+                continue
             if sc >= 0.05 or len(scored_items) < min(3, len(vec_ranked)):
                 scored_items.append((sc, cid))
     else:

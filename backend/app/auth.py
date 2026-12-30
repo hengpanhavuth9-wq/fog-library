@@ -10,9 +10,9 @@ import sqlite3
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from fastapi import Header, HTTPException, status
+from fastapi import Header, HTTPException
 
-from .config import settings
+from . import config
 
 EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]{2,}$")
 
@@ -42,12 +42,17 @@ def verify_password(password: str, expected_hash_hex: str, salt_hex: str) -> boo
 def create_session(conn: sqlite3.Connection, user_id: str) -> str:
     token = secrets.token_urlsafe(32)
     now = datetime.now(timezone.utc)
-    expires = now + timedelta(days=settings.session_ttl_days)
+    expires = now + timedelta(days=config.settings.session_ttl_days)
     conn.execute(
         "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
         (token, user_id, now.isoformat(), expires.isoformat()),
     )
     return token
+
+
+def prune_expired_sessions(conn: sqlite3.Connection) -> int:
+    cur = conn.execute("DELETE FROM sessions WHERE expires_at < ?", (utc_now_iso(),))
+    return cur.rowcount
 
 
 def register_user(conn: sqlite3.Connection, name: str, email: str, password: str) -> dict:
@@ -67,13 +72,16 @@ def register_user(conn: sqlite3.Connection, name: str, email: str, password: str
     user_id = f"usr_{uuid.uuid4().hex[:12]}"
     pw_hash, salt_hex = hash_password(password)
     now = utc_now_iso()
-    conn.execute(
-        """
-        INSERT INTO users (id, name, email, password_hash, salt, is_guest, created_at)
-        VALUES (?, ?, ?, ?, ?, 0, ?)
-        """,
-        (user_id, clean_name, clean_email, pw_hash, salt_hex, now),
-    )
+    try:
+        conn.execute(
+            """
+            INSERT INTO users (id, name, email, password_hash, salt, is_guest, created_at)
+            VALUES (?, ?, ?, ?, ?, 0, ?)
+            """,
+            (user_id, clean_name, clean_email, pw_hash, salt_hex, now),
+        )
+    except sqlite3.IntegrityError as exc:
+        raise HTTPException(status_code=409, detail="An account with this email already exists.") from exc
     token = create_session(conn, user_id)
     return {
         "token": token,
@@ -158,18 +166,3 @@ def extract_bearer_token(
     if authorization and authorization.lower().startswith("bearer "):
         return authorization[7:].strip()
     return None
-
-
-def require_user(
-    conn: sqlite3.Connection,
-    x_session_token: str | None,
-    authorization: str | None,
-) -> dict:
-    token = extract_bearer_token(x_session_token, authorization)
-    user = resolve_user_from_token(conn, token)
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Missing or expired session token.",
-        )
-    return user
