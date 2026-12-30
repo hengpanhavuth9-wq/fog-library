@@ -179,6 +179,27 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 
 CREATE INDEX IF NOT EXISTS idx_conv_user_updated ON chat_conversations(user_id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_msg_conv_created ON chat_messages(conversation_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS reading_notes (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    book_id TEXT NOT NULL,
+    chapter_id TEXT NOT NULL,
+    chapter_number INTEGER NOT NULL,
+    quote TEXT NOT NULL DEFAULT '',
+    note TEXT NOT NULL DEFAULT '',
+    char_start INTEGER NOT NULL DEFAULT 0,
+    char_end INTEGER NOT NULL DEFAULT 0,
+    color TEXT NOT NULL DEFAULT 'amber',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (book_id) REFERENCES books(id) ON DELETE CASCADE,
+    FOREIGN KEY (chapter_id) REFERENCES chapters(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_notes_user_book ON reading_notes(user_id, book_id, chapter_number);
+CREATE INDEX IF NOT EXISTS idx_notes_user_chapter ON reading_notes(user_id, chapter_id);
 """
 
 

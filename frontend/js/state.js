@@ -24,8 +24,12 @@ export const state = {
 
   readerBookDetail: null,
   readerChapterData: null,
-  highlightSpan: null, // { chapterId, start, end }
+  readerNotes: [],
+  readerBookNotes: [],
+  highlightSpan: null, // { chapterId, start, end, citation, snippet }
   readerFontSize: Number(localStorage.getItem("fog_reader_size")) || 17,
+  readerFontFamily: localStorage.getItem("fog_reader_font") || "sans", // sans | serif
+  readerLineHeight: localStorage.getItem("fog_reader_lh") || "cozy", // compact | cozy | airy
 
   librarySearch: "",
   libraryGenre: "ALL",

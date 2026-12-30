@@ -45,7 +45,7 @@ function appendInlineFormatted(parent, text, hits, onJumpHit) {
   }
 }
 
-function renderRichProse(container, rawText, hits, onJumpHit) {
+export function renderRichProse(container, rawText, hits, onJumpHit) {
   container.replaceChildren();
   const blocks = (rawText || "").split(/\n\s*\n/);
   for (const block of blocks) {
@@ -509,6 +509,65 @@ function buildFigureNode(imgItem, handlers) {
   return fig;
 }
 
+function _appendTextWithUserHighlights(parent, text, absOffset, userNotes, onNoteClick) {
+  if (!userNotes?.length || !text) {
+    parent.append(document.createTextNode(text));
+    return;
+  }
+  const segEnd = absOffset + text.length;
+  const spans = [];
+  for (const n of userNotes) {
+    if (!n.quote) continue;
+    let s = Number(n.char_start) || 0;
+    let e = Number(n.char_end) || 0;
+    if (e <= s) {
+      const idx = text.indexOf(n.quote);
+      if (idx !== -1) {
+        s = absOffset + idx;
+        e = s + n.quote.length;
+      } else {
+        continue;
+      }
+    }
+    const os = Math.max(absOffset, s);
+    const oe = Math.min(segEnd, e);
+    if (oe > os) spans.push({ start: os - absOffset, end: oe - absOffset, note: n });
+  }
+  if (!spans.length) {
+    parent.append(document.createTextNode(text));
+    return;
+  }
+  spans.sort((a, b) => a.start - b.start);
+  let cursor = 0;
+  for (const sp of spans) {
+    if (sp.start < cursor) continue;
+    if (sp.start > cursor) parent.append(document.createTextNode(text.slice(cursor, sp.start)));
+    const mark = el("mark", `user-highlight hl-${sp.note.color || "amber"}`, text.slice(sp.start, sp.end));
+    mark.title = sp.note.note ? `Note: ${sp.note.note}` : "Highlighted passage (click to view notes)";
+    mark.onclick = (ev) => {
+      ev.stopPropagation();
+      if (onNoteClick) onNoteClick(sp.note);
+    };
+    parent.append(mark);
+    cursor = sp.end;
+  }
+  if (cursor < text.length) parent.append(document.createTextNode(text.slice(cursor)));
+}
+
+function _buildParaBlock(blockText, absOffset, handlers) {
+  const leadTrim = blockText.length - blockText.trimStart().length;
+  const t = blockText.trim();
+  if (!t) return null;
+  const mdImg = t.match(/^!\[([^\]]*)\]\(([^)\s]+)\)$/);
+  if (mdImg && isSafeImageUrl(mdImg[2])) {
+    return buildFigureNode({ image_url: mdImg[2], caption: mdImg[1].trim() }, handlers);
+  }
+  const p = el("p");
+  p.dataset.charStart = String(absOffset + leadTrim);
+  _appendTextWithUserHighlights(p, t, absOffset + leadTrim, state.readerNotes || [], handlers?.onOpenNote);
+  return p;
+}
+
 export function renderReaderView(handlers) {
   const ch = state.readerChapterData;
   const detail = state.readerBookDetail;
@@ -516,11 +575,13 @@ export function renderReaderView(handlers) {
   const chapSel = $("readerChapterSelect");
   const bmBtn = $("readerBookmarkBtn");
   const addImgBtn = $("readerAddImgBtn");
+  const notesBtn = $("readerNotesBtn");
 
   if (!ch || !detail) {
     chapSel.replaceChildren();
     bmBtn.hidden = true;
     if (addImgBtn) addImgBtn.hidden = true;
+    if (notesBtn) notesBtn.textContent = "Notes";
     wrap.replaceChildren(el("p", "muted", "Choose any book from Books Read or Library to start reading."));
     return;
   }
@@ -547,8 +608,12 @@ export function renderReaderView(handlers) {
   if (addImgBtn) {
     addImgBtn.hidden = ch.locked && !ch.peeking;
   }
+  if (notesBtn) {
+    const nc = (state.readerNotes || []).length;
+    notesBtn.textContent = nc > 0 ? `Notes (${nc})` : "Notes";
+  }
 
-  const art = el("article", "reader-article");
+  const art = el("article", `reader-article font-${state.readerFontFamily || "sans"} lh-${state.readerLineHeight || "cozy"}`);
   art.style.setProperty("--reader-size", `${state.readerFontSize}px`);
 
   const headerCard = el("div", "reader-header-card");
@@ -562,8 +627,9 @@ export function renderReaderView(handlers) {
   }
   const headText = el("div", "reader-header-text");
   const imgCount = (ch.images || []).length;
+  const estMin = Math.max(1, Math.round((ch.word_count || 0) / 220));
   headText.append(
-    el("div", "muted small", `${ch.book_title} · by ${ch.book_author} · Chapter ${ch.chapter_number} (${ch.word_count} words${imgCount ? ` · ${imgCount} pictures` : ""})`),
+    el("div", "muted small", `${ch.book_title} · by ${ch.book_author} · Chapter ${ch.chapter_number} (${ch.word_count} words · ~${estMin} min read${imgCount ? ` · ${imgCount} pictures` : ""})`),
     el("h1", null, ch.title)
   );
   headerCard.append(headText);
@@ -595,38 +661,57 @@ export function renderReaderView(handlers) {
 
   const prose = el("div", "reader-prose");
   const raw = ch.content || "";
-  const hl = state.highlightSpan && state.highlightSpan.chapterId === ch.id ? state.highlightSpan : null;
+  let hl = state.highlightSpan && state.highlightSpan.chapterId === ch.id ? state.highlightSpan : null;
+  let hlStart = -1;
+  let hlEnd = -1;
+  if (hl) {
+    if (hl.end > hl.start && hl.start >= 0 && hl.end <= raw.length) {
+      hlStart = hl.start;
+      hlEnd = hl.end;
+    } else if (hl.snippet) {
+      const needle = hl.snippet.replace(/^…|…$/g, "").trim().slice(0, 80);
+      const pos = needle ? raw.indexOf(needle) : -1;
+      if (pos !== -1) {
+        hlStart = pos;
+        hlEnd = Math.min(raw.length, pos + needle.length);
+      }
+    }
+  }
+  if (hl && hlEnd > hlStart) {
+    const banner = el("div", "cite-banner");
+    banner.append(el("span", null, `Showing cited passage${hl.citation ? ` [${hl.citation}]` : ""}`));
+    const clearBtn = el("button", "btn-ghost sm", "Clear");
+    clearBtn.type = "button";
+    clearBtn.onclick = () => handlers.onClearHighlight?.();
+    banner.append(clearBtn);
+    art.append(banner);
+  }
+
   let markNode = null;
   const paraNodes = [];
-
-  const createBlockNode = (blockText) => {
-    const t = blockText.trim();
-    if (!t) return null;
-    const mdImg = t.match(/^!\[([^\]]*)\]\(([^)\s]+)\)$/);
-    if (mdImg && isSafeImageUrl(mdImg[2])) {
-      return buildFigureNode({ image_url: mdImg[2], caption: mdImg[1].trim() }, handlers);
-    }
-    return el("p", null, t);
-  };
-
-  if (hl && hl.end > hl.start && hl.start >= 0 && hl.end <= raw.length) {
-    const pushTextBlocks = (txt) => {
-      for (const p of txt.split(/\n\s*\n/)) {
-        const node = createBlockNode(p);
+  const pushSplitBlocks = (sliceText, baseOffset) => {
+    let offset = 0;
+    const parts = sliceText.split(/(\n\s*\n)/);
+    for (let i = 0; i < parts.length; i++) {
+      const chunk = parts[i];
+      if (i % 2 === 0 && chunk.trim()) {
+        const node = _buildParaBlock(chunk, baseOffset + offset, handlers);
         if (node) paraNodes.push(node);
       }
-    };
-    pushTextBlocks(raw.slice(0, hl.start));
+      offset += chunk.length;
+    }
+  };
+
+  if (hlEnd > hlStart) {
+    pushSplitBlocks(raw.slice(0, hlStart), 0);
     const p = el("p");
-    markNode = el("mark", "cite-highlight", raw.slice(hl.start, hl.end));
+    p.dataset.charStart = String(hlStart);
+    markNode = el("mark", "cite-highlight cite-pulse", raw.slice(hlStart, hlEnd));
     p.append(markNode);
     paraNodes.push(p);
-    pushTextBlocks(raw.slice(hl.end));
+    pushSplitBlocks(raw.slice(hlEnd), hlEnd);
   } else {
-    for (const p of raw.split(/\n\s*\n/)) {
-      const node = createBlockNode(p);
-      if (node) paraNodes.push(node);
-    }
+    pushSplitBlocks(raw, 0);
   }
 
   // Interleave chapter_images cleanly according to placement_ratio without disturbing text offsets
@@ -723,4 +808,115 @@ export function renderQuickSearchModal(data, handlers) {
       container.append(btn);
     }
   }
+}
+
+export function renderNotesList(notes, handlers) {
+  const body = $("notesListBody");
+  if (!body) return;
+  body.replaceChildren();
+  if (!notes?.length) {
+    body.append(el("p", "muted small", "No highlights or notes saved here yet. Select text in the chapter to highlight it."));
+    return;
+  }
+  for (const n of notes) {
+    const card = el("div", `note-card hl-${n.color || "amber"}`);
+    const top = el("div", "row between");
+    top.append(
+      el("span", "chap-tag", `Ch. ${n.chapter_number}${n.chapter_title ? ` · ${n.chapter_title}` : ""}`),
+      (() => {
+        const acts = el("div", "row");
+        const jump = el("button", "mini-btn", "Jump →");
+        jump.type = "button";
+        jump.onclick = () => handlers.onJumpNote(n);
+        const del = el("button", "mini-btn danger", "Delete");
+        del.type = "button";
+        del.onclick = () => handlers.onDeleteNote(n.id);
+        acts.append(jump, del);
+        return acts;
+      })()
+    );
+    card.append(top);
+    if (n.quote) card.append(el("blockquote", "note-quote", `“${n.quote}”`));
+    if (n.note) card.append(el("p", "small", n.note));
+    body.append(card);
+  }
+}
+
+export function renderRecapModal(data) {
+  $("recapTitle").textContent = `Previously in ${data.title}`;
+  $("recapScopeLine").textContent = data.up_to_chapter > 0
+    ? `Chapters 1–${data.up_to_chapter} of ${data.total_chapters} · ${data.spoiler_shield_enabled ? "Spoiler Shield ON" : "All Unlocked"} · ${data.provider}`
+    : `No chapters unlocked yet · Spoiler-free premise`;
+
+  const body = $("recapBody");
+  body.replaceChildren();
+
+  const prose = el("div", "recap-prose");
+  renderRichProse(prose, data.recap || "", [], () => {});
+  body.append(prose);
+
+  if (data.characters?.length) {
+    body.append(el("div", "side-section-label", "Characters & Key Terms (Unlocked)"));
+    const chips = el("div", "recap-chips");
+    for (const c of data.characters) {
+      chips.append(el("span", "recap-chip", `${c.name}${c.chapter ? ` · Ch.${c.chapter}` : ""}`));
+    }
+    body.append(chips);
+  }
+
+  if (data.chapter_highlights?.length) {
+    const det = el("details", "advanced-box");
+    det.append(el("summary", null, `Chapter Digest (${data.chapter_highlights.length} unlocked)`));
+    const list = el("div", "recap-digest");
+    list.style.marginTop = "10px";
+    for (const h of data.chapter_highlights) {
+      const row = el("div", "recap-chap-row");
+      row.append(
+        el("strong", "small", `Ch. ${h.chapter_number}: ${h.title}`),
+        el("p", "muted small", h.summary || "")
+      );
+      list.append(row);
+    }
+    det.append(list);
+    body.append(det);
+  }
+}
+
+export function renderBenchmarkTable(data) {
+  const box = $("benchmarkResultsBox");
+  if (!box) return;
+  box.hidden = false;
+  box.replaceChildren();
+  const corp = data.corpus || {};
+  box.append(
+    el(
+      "div",
+      "muted small",
+      `${corp.books || 0} books · ${corp.chunks || 0} chunks · ${corp.embedding_model || ""} · k=${data.top_k}`
+    )
+  );
+  const table = el("table", "bench-table");
+  const thead = el("thead");
+  const hr = el("tr");
+  for (const label of ["Mode", "R@1", `R@${data.top_k}`, "MRR", "Leaks", "Avg ms"]) {
+    hr.append(el("th", null, label));
+  }
+  thead.append(hr);
+  table.append(thead);
+
+  const tbody = el("tbody");
+  for (const [name, m] of Object.entries(data.modes || {})) {
+    const tr = el("tr");
+    tr.append(
+      el("td", null, name),
+      el("td", null, `${(m.recall_at_1 * 100).toFixed(0)}%`),
+      el("td", null, `${(m.recall_at_k * 100).toFixed(0)}%`),
+      el("td", null, m.mrr.toFixed(3)),
+      el("td", null, `${m.spoiler_leaks}/${m.spoiler_tests_total}`),
+      el("td", null, `${m.avg_ms.toFixed(1)}`)
+    );
+    tbody.append(tr);
+  }
+  table.append(tbody);
+  box.append(table);
 }

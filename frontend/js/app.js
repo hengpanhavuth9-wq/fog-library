@@ -4,12 +4,15 @@ import { api, getToken, setToken } from "./api.js";
 import {
   $,
   el,
+  renderBenchmarkTable,
   renderChatView,
   renderComposerControls,
   renderHeaderAndAccount,
   renderLibraryView,
+  renderNotesList,
   renderQuickSearchModal,
   renderReaderView,
+  renderRecapModal,
   renderSidebar,
   renderViewVisibility,
 } from "./render.js";
@@ -19,8 +22,100 @@ let streamAbort = null;
 let gateMode = "login";
 let quickSearchTimer = null;
 let activeBookmarkBookId = null;
+let activeNotesTab = "chapter";
+let selectedNoteColor = "amber";
+let pendingSelection = null;
+
+// Browser read-aloud TTS state
+let ttsQueue = [];
+let ttsIndex = 0;
+let ttsActive = false;
+let ttsPaused = false;
+let ttsNodes = [];
+
+function stopTts() {
+  ttsActive = false;
+  ttsPaused = false;
+  ttsQueue = [];
+  ttsIndex = 0;
+  for (const n of ttsNodes) n.classList.remove("tts-speaking");
+  ttsNodes = [];
+  if (typeof window !== "undefined" && "speechSynthesis" in window) {
+    try { window.speechSynthesis.cancel(); } catch {}
+  }
+  const bar = $("readerTtsBar");
+  const btn = $("readerTtsBtn");
+  if (bar) bar.hidden = true;
+  if (btn) btn.textContent = "Listen";
+}
+
+function speakNextTts() {
+  if (!ttsActive || ttsPaused) return;
+  for (const n of ttsNodes) n.classList.remove("tts-speaking");
+  if (ttsIndex >= ttsQueue.length) {
+    stopTts();
+    return;
+  }
+  const item = ttsQueue[ttsIndex];
+  if (item.node) {
+    item.node.classList.add("tts-speaking");
+    item.node.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+  const utter = new SpeechSynthesisUtterance(item.text);
+  utter.rate = Number($("ttsRateSelect")?.value) || 1.0;
+  utter.onend = () => {
+    if (!ttsActive || ttsPaused) return;
+    ttsIndex += 1;
+    speakNextTts();
+  };
+  utter.onerror = () => {
+    stopTts();
+  };
+  window.speechSynthesis.speak(utter);
+}
+
+function startTts() {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+    alert("Read-aloud is not supported in this browser.");
+    return;
+  }
+  stopTts();
+  const paras = [...document.querySelectorAll("#readerContentWrap .reader-prose p")];
+  const queue = paras
+    .map((p) => ({ node: p, text: (p.textContent || "").trim() }))
+    .filter((item) => item.text.length > 0);
+  if (!queue.length) return;
+  ttsQueue = queue;
+  ttsNodes = queue.map((i) => i.node);
+  ttsIndex = 0;
+  ttsActive = true;
+  ttsPaused = false;
+  $("readerTtsBar").hidden = false;
+  $("ttsPlayPauseBtn").textContent = "⏸";
+  $("readerTtsBtn").textContent = "Listening";
+  speakNextTts();
+}
+
+function syncTypoControls() {
+  const sz = $("typoSizeVal");
+  if (sz) sz.textContent = `${state.readerFontSize}px`;
+  $("typoSansBtn")?.classList.toggle("active", state.readerFontFamily !== "serif");
+  $("typoSerifBtn")?.classList.toggle("active", state.readerFontFamily === "serif");
+  $("typoLineCompact")?.classList.toggle("active", state.readerLineHeight === "compact");
+  $("typoLineCozy")?.classList.toggle("active", state.readerLineHeight === "cozy");
+  $("typoLineAiry")?.classList.toggle("active", state.readerLineHeight === "airy");
+}
+
+function hideSelectionPopover() {
+  const pop = $("selectionPopover");
+  if (pop) pop.hidden = true;
+}
 
 function setView(viewName) {
+  if (viewName !== "reader") {
+    stopTts();
+    hideSelectionPopover();
+  }
   state.view = viewName;
   renderViewVisibility();
   renderSidebar(handlers);
@@ -201,7 +296,28 @@ async function sendChatMessage(text) {
   }
 }
 
+async function loadNotesForReader() {
+  if (!state.readerChapterData || !state.user) {
+    state.readerNotes = [];
+    state.readerBookNotes = [];
+    return;
+  }
+  try {
+    const [chNotes, bkNotes] = await Promise.all([
+      api.listNotes({ chapterId: state.readerChapterData.id }),
+      api.listNotes({ bookId: state.readerChapterData.book_id }),
+    ]);
+    state.readerNotes = chNotes.notes || [];
+    state.readerBookNotes = bkNotes.notes || [];
+  } catch {
+    state.readerNotes = [];
+    state.readerBookNotes = [];
+  }
+}
+
 async function openBookAtChapter(bookId, chapterId = null, peek = false) {
+  stopTts();
+  hideSelectionPopover();
   const detail = await api.getBook(bookId);
   state.readerBookDetail = detail;
   const chapters = detail.chapters || [];
@@ -223,8 +339,50 @@ async function openBookAtChapter(bookId, chapterId = null, peek = false) {
     state.readerChapterData = null;
   }
   setView("reader");
-  await refreshLibraryData();
+  await Promise.all([refreshLibraryData(), loadNotesForReader()]);
   renderAll();
+}
+
+async function openNotesModalFor(prefill = null) {
+  if (!state.readerChapterData) return;
+  $("noteErr").textContent = "";
+  $("notesModalTitle").textContent = `${state.readerChapterData.book_title} — Highlights & Notes`;
+  if (prefill) {
+    $("noteQuoteInput").value = prefill.quote || "";
+    $("noteTextInput").value = "";
+    $("noteStartInput").value = String(prefill.start || 0);
+    $("noteEndInput").value = String(prefill.end || 0);
+  } else {
+    $("noteQuoteInput").value = "";
+    $("noteTextInput").value = "";
+    $("noteStartInput").value = "0";
+    $("noteEndInput").value = "0";
+  }
+  await loadNotesForReader();
+  renderNotesList(activeNotesTab === "book" ? state.readerBookNotes : state.readerNotes, handlers);
+  if (!$("notesModal").open) $("notesModal").showModal();
+}
+
+async function loadAndShowRecap() {
+  if (!state.readerChapterData) return;
+  const bookId = state.readerChapterData.book_id;
+  $("recapTitle").textContent = `Previously in ${state.readerChapterData.book_title}`;
+  $("recapScopeLine").textContent = "Generating spoiler-safe recap…";
+  $("recapBody").replaceChildren(el("p", "muted", "Reading unlocked chapters up to your bookmark…"));
+  if (!$("recapModal").open) $("recapModal").showModal();
+  try {
+    const data = await api.getBookRecap(bookId, {
+      language: state.language,
+      provider: state.settings.provider,
+      ollama_base_url: state.settings.ollamaBaseUrl,
+      ollama_model: state.settings.ollamaModel || null,
+      gemini_api_key: state.settings.geminiApiKey || null,
+      openai_api_key: state.settings.openaiApiKey || null,
+    });
+    renderRecapModal(data);
+  } catch (err) {
+    $("recapBody").replaceChildren(el("p", "err", err.message));
+  }
 }
 
 async function openBookmarkModalFor(bookId) {
@@ -294,8 +452,38 @@ const handlers = {
       chapterId: hit.chapter_id,
       start: hit.char_start,
       end: hit.char_end,
+      citation: hit.citation || "",
+      snippet: hit.excerpt || hit.content || "",
     };
     await openBookAtChapter(hit.book_id, hit.chapter_id, false);
+  },
+
+  onClearHighlight() {
+    state.highlightSpan = null;
+    renderReaderView(handlers);
+  },
+
+  onOpenNote() {
+    openNotesModalFor(null);
+  },
+
+  async onJumpNote(note) {
+    $("notesModal").close();
+    state.highlightSpan = {
+      chapterId: note.chapter_id,
+      start: note.char_start || 0,
+      end: note.char_end || 0,
+      citation: "Note",
+      snippet: note.quote || "",
+    };
+    await openBookAtChapter(note.book_id, note.chapter_id, false);
+  },
+
+  async onDeleteNote(noteId) {
+    await api.deleteNote(noteId);
+    await loadNotesForReader();
+    renderNotesList(activeNotesTab === "book" ? state.readerBookNotes : state.readerNotes, handlers);
+    renderReaderView(handlers);
   },
 
   async onScopeBookAndChat(bookId) {
@@ -657,12 +845,193 @@ function bindEvents() {
   $("fontDecBtn").onclick = () => {
     state.readerFontSize = Math.max(14, state.readerFontSize - 1);
     localStorage.setItem("fog_reader_size", String(state.readerFontSize));
+    syncTypoControls();
     renderReaderView(handlers);
   };
   $("fontIncBtn").onclick = () => {
     state.readerFontSize = Math.min(24, state.readerFontSize + 1);
     localStorage.setItem("fog_reader_size", String(state.readerFontSize));
+    syncTypoControls();
     renderReaderView(handlers);
+  };
+
+  // Typography popover (Aa)
+  $("readerTypoBtn").onclick = (e) => {
+    e.stopPropagation();
+    const pop = $("readerTypoPopover");
+    syncTypoControls();
+    pop.hidden = !pop.hidden;
+  };
+  document.addEventListener("click", (e) => {
+    const pop = $("readerTypoPopover");
+    if (pop && !pop.hidden && !e.target.closest(".reader-typo-wrap")) pop.hidden = true;
+    const selPop = $("selectionPopover");
+    if (selPop && !selPop.hidden && !e.target.closest("#selectionPopover")) {
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed) hideSelectionPopover();
+    }
+  });
+  const setFontFam = (fam) => {
+    state.readerFontFamily = fam;
+    localStorage.setItem("fog_reader_font", fam);
+    syncTypoControls();
+    renderReaderView(handlers);
+  };
+  $("typoSansBtn").onclick = () => setFontFam("sans");
+  $("typoSerifBtn").onclick = () => setFontFam("serif");
+  const setLineH = (lh) => {
+    state.readerLineHeight = lh;
+    localStorage.setItem("fog_reader_lh", lh);
+    syncTypoControls();
+    renderReaderView(handlers);
+  };
+  $("typoLineCompact").onclick = () => setLineH("compact");
+  $("typoLineCozy").onclick = () => setLineH("cozy");
+  $("typoLineAiry").onclick = () => setLineH("airy");
+
+  // Read-aloud TTS
+  $("readerTtsBtn").onclick = () => {
+    if (ttsActive) stopTts();
+    else startTts();
+  };
+  $("ttsPlayPauseBtn").onclick = () => {
+    if (!ttsActive) return;
+    if (ttsPaused) {
+      ttsPaused = false;
+      $("ttsPlayPauseBtn").textContent = "⏸";
+      try { window.speechSynthesis.resume(); } catch {}
+    } else {
+      ttsPaused = true;
+      $("ttsPlayPauseBtn").textContent = "▶";
+      try { window.speechSynthesis.pause(); } catch {}
+    }
+  };
+  $("ttsStopBtn").onclick = stopTts;
+  $("ttsRateSelect").onchange = () => {
+    if (ttsActive && !ttsPaused) {
+      try { window.speechSynthesis.cancel(); } catch {}
+      speakNextTts();
+    }
+  };
+
+  // Spoiler-safe Recap
+  $("readerRecapBtn").onclick = loadAndShowRecap;
+  $("recapRegenBtn").onclick = loadAndShowRecap;
+
+  // Highlights & Notes modal
+  $("readerNotesBtn").onclick = () => openNotesModalFor(null);
+  $("notesTabChapter").onclick = () => {
+    activeNotesTab = "chapter";
+    $("notesTabChapter").classList.add("active");
+    $("notesTabBook").classList.remove("active");
+    renderNotesList(state.readerNotes, handlers);
+  };
+  $("notesTabBook").onclick = () => {
+    activeNotesTab = "book";
+    $("notesTabBook").classList.add("active");
+    $("notesTabChapter").classList.remove("active");
+    renderNotesList(state.readerBookNotes, handlers);
+  };
+  document.querySelectorAll("[data-note-color]").forEach((btn) => {
+    btn.onclick = () => {
+      selectedNoteColor = btn.dataset.noteColor || "amber";
+      document.querySelectorAll("[data-note-color]").forEach((b) => b.classList.toggle("active", b === btn));
+    };
+  });
+  $("addNoteForm").onsubmit = async (e) => {
+    e.preventDefault();
+    if (!state.readerChapterData) return;
+    const quote = $("noteQuoteInput").value.trim();
+    const note = $("noteTextInput").value.trim();
+    if (!quote && !note) {
+      $("noteErr").textContent = "Enter a highlighted quote or a note.";
+      return;
+    }
+    $("saveNoteBtn").disabled = true;
+    $("noteErr").textContent = "";
+    try {
+      await api.createNote(state.readerChapterData.book_id, state.readerChapterData.id, {
+        quote,
+        note,
+        char_start: Number($("noteStartInput").value) || 0,
+        char_end: Number($("noteEndInput").value) || 0,
+        color: selectedNoteColor,
+      });
+      $("noteQuoteInput").value = "";
+      $("noteTextInput").value = "";
+      $("noteStartInput").value = "0";
+      $("noteEndInput").value = "0";
+      await loadNotesForReader();
+      renderNotesList(activeNotesTab === "book" ? state.readerBookNotes : state.readerNotes, handlers);
+      renderReaderView(handlers);
+    } catch (err) {
+      $("noteErr").textContent = err.message;
+    } finally {
+      $("saveNoteBtn").disabled = false;
+    }
+  };
+
+  // Floating selection highlight popover inside Reader
+  $("readerContentWrap").addEventListener("mouseup", () => {
+    if (!state.readerChapterData || state.readerChapterData.locked) {
+      hideSelectionPopover();
+      return;
+    }
+    const sel = window.getSelection();
+    const text = sel ? sel.toString().trim() : "";
+    if (!sel || sel.isCollapsed || text.length < 3) {
+      hideSelectionPopover();
+      return;
+    }
+    const range = sel.getRangeAt(0);
+    const proseEl = range.commonAncestorContainer.nodeType === 1
+      ? range.commonAncestorContainer.closest(".reader-prose")
+      : range.commonAncestorContainer.parentElement?.closest(".reader-prose");
+    if (!proseEl) {
+      hideSelectionPopover();
+      return;
+    }
+    const raw = state.readerChapterData.content || "";
+    const pos = raw.indexOf(text.slice(0, 80));
+    pendingSelection = {
+      quote: text.slice(0, 1500),
+      start: pos >= 0 ? pos : 0,
+      end: pos >= 0 ? Math.min(raw.length, pos + text.length) : 0,
+    };
+    const rect = range.getBoundingClientRect();
+    const pop = $("selectionPopover");
+    pop.style.left = `${Math.max(12, Math.min(window.innerWidth - 200, rect.left + rect.width / 2 - 80))}px`;
+    pop.style.top = `${Math.max(12, rect.top - 48)}px`;
+    pop.hidden = false;
+  });
+  document.querySelectorAll("[data-hl-color]").forEach((btn) => {
+    btn.onclick = async () => {
+      if (!pendingSelection || !state.readerChapterData) return;
+      const color = btn.dataset.hlColor || "amber";
+      hideSelectionPopover();
+      try {
+        await api.createNote(state.readerChapterData.book_id, state.readerChapterData.id, {
+          quote: pendingSelection.quote,
+          note: "",
+          char_start: pendingSelection.start,
+          char_end: pendingSelection.end,
+          color,
+        });
+        window.getSelection()?.removeAllRanges();
+        pendingSelection = null;
+        await loadNotesForReader();
+        renderReaderView(handlers);
+      } catch (err) {
+        alert(err.message);
+      }
+    };
+  });
+  $("selAddNoteBtn").onclick = () => {
+    const snap = pendingSelection;
+    hideSelectionPopover();
+    window.getSelection()?.removeAllRanges();
+    pendingSelection = null;
+    openNotesModalFor(snap);
   };
 
   // Quick search modal (Ctrl+K)
@@ -724,15 +1093,46 @@ function bindEvents() {
     fd.append("author", $("uploadAuthorInput").value.trim() || "Uploaded Author");
     fd.append("genre", $("uploadGenreInput").value.trim() || "Uploaded Book");
     fd.append("description", $("uploadDescInput").value.trim());
+    const progWrap = $("uploadProgressWrap");
+    const progMsg = $("uploadProgressMsg");
+    const progPct = $("uploadProgressPct");
+    const progBar = $("uploadProgressBar");
     $("uploadSubmitBtn").disabled = true;
     $("uploadErr").textContent = "";
+    progWrap.hidden = false;
+    progMsg.textContent = "Uploading file…";
+    progPct.textContent = "2%";
+    progBar.style.width = "2%";
     try {
-      const created = await api.uploadBook(fd);
+      const { job_id } = await api.startUploadJob(fd);
+      let doneResult = null;
+      let jobErr = "";
+      await api.streamJob(job_id, {
+        onProgress: (job) => {
+          const pct = Math.round(job.percent || 0);
+          progMsg.textContent = job.message || "Processing…";
+          progPct.textContent = `${pct}%`;
+          progBar.style.width = `${pct}%`;
+        },
+        onError: (job) => {
+          jobErr = job.error || job.message || "Upload failed.";
+        },
+        onDone: (job) => {
+          doneResult = job.result;
+        },
+      });
+      if (jobErr) throw new Error(jobErr);
+      if (!doneResult?.book_id) throw new Error("Upload finished without a book ID.");
+      progMsg.textContent = "Complete!";
+      progPct.textContent = "100%";
+      progBar.style.width = "100%";
       $("addBookModal").close();
+      progWrap.hidden = true;
       await refreshLibraryData();
-      await openBookAtChapter(created.book_id, null, false);
+      await openBookAtChapter(doneResult.book_id, null, false);
     } catch (err) {
       $("uploadErr").textContent = err.message;
+      progWrap.hidden = true;
     } finally {
       $("uploadSubmitBtn").disabled = false;
     }
@@ -777,20 +1177,51 @@ function bindEvents() {
     e.preventDefault();
     const gid = Number($("gutenbergIdInput").value);
     if (!gid) return;
+    const progWrap = $("gutenbergProgressWrap");
+    const progMsg = $("gutenbergProgressMsg");
+    const progPct = $("gutenbergProgressPct");
+    const progBar = $("gutenbergProgressBar");
     $("gutenbergSubmitBtn").disabled = true;
     $("gutenbergErr").textContent = "";
+    progWrap.hidden = false;
+    progMsg.textContent = `Starting Gutenberg #${gid}…`;
+    progPct.textContent = "2%";
+    progBar.style.width = "2%";
     try {
-      const created = await api.importGutenberg({
+      const { job_id } = await api.startGutenbergJob({
         gutenberg_id: gid,
         title: $("gutenbergTitleInput").value.trim(),
         author: $("gutenbergAuthorInput").value.trim() || "Project Gutenberg Author",
         genre: $("gutenbergGenreInput").value.trim() || "Classic Literature",
       });
+      let doneResult = null;
+      let jobErr = "";
+      await api.streamJob(job_id, {
+        onProgress: (job) => {
+          const pct = Math.round(job.percent || 0);
+          progMsg.textContent = job.message || "Importing…";
+          progPct.textContent = `${pct}%`;
+          progBar.style.width = `${pct}%`;
+        },
+        onError: (job) => {
+          jobErr = job.error || job.message || "Import failed.";
+        },
+        onDone: (job) => {
+          doneResult = job.result;
+        },
+      });
+      if (jobErr) throw new Error(jobErr);
+      if (!doneResult?.book_id) throw new Error("Import finished without a book ID.");
+      progMsg.textContent = "Complete!";
+      progPct.textContent = "100%";
+      progBar.style.width = "100%";
       $("addBookModal").close();
+      progWrap.hidden = true;
       await refreshLibraryData();
-      await openBookAtChapter(created.book_id, null, false);
+      await openBookAtChapter(doneResult.book_id, null, false);
     } catch (err) {
       $("gutenbergErr").textContent = err.message;
+      progWrap.hidden = true;
     } finally {
       $("gutenbergSubmitBtn").disabled = false;
     }
@@ -825,6 +1256,21 @@ function bindEvents() {
   $("refreshModelsBtn").onclick = () => {
     state.settings.ollamaBaseUrl = $("ollamaUrlInput").value.trim() || "http://127.0.0.1:11434";
     refreshProviders();
+  };
+  $("runBenchmarkBtn").onclick = async () => {
+    const btn = $("runBenchmarkBtn");
+    const box = $("benchmarkResultsBox");
+    btn.disabled = true;
+    box.hidden = false;
+    box.replaceChildren(el("p", "muted small", "Running Lexical vs Dense vs Hybrid RRF vs Hybrid+Rerank benchmark…"));
+    try {
+      const data = await api.runBenchmark(5);
+      renderBenchmarkTable(data);
+    } catch (err) {
+      box.replaceChildren(el("p", "err small", err.message));
+    } finally {
+      btn.disabled = false;
+    }
   };
   $("settingsForm").onsubmit = (e) => {
     e.preventDefault();

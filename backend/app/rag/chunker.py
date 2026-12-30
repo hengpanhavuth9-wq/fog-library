@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import io
+import posixpath
 import re
+import zipfile
 from dataclasses import dataclass
+from html.parser import HTMLParser
+from urllib.parse import unquote
+from xml.etree import ElementTree as ET
 
 from pypdf import PdfReader
 
@@ -63,9 +68,288 @@ def detect_image_ext(data: bytes) -> str | None:
     return None
 
 
+class _EpubHTMLParser(HTMLParser):
+    """Lightweight stdlib HTML/XHTML extractor yielding clean text blocks and image refs."""
+
+    _SKIP_TAGS = {"script", "style", "head", "noscript"}
+    _BLOCK_TAGS = {
+        "p", "div", "h1", "h2", "h3", "h4", "h5", "h6",
+        "li", "blockquote", "section", "article", "tr", "pre",
+    }
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._in_title = False
+        self._in_heading = False
+        self._heading_buf: list[str] = []
+        self._title_buf: list[str] = []
+        self.detected_title = ""
+        self.parts: list[str] = []
+        self.char_len = 0
+        self.images: list[tuple[str, str, int]] = []  # (src, alt, text_offset)
+
+    def _push(self, text: str) -> None:
+        if not text:
+            return
+        self.parts.append(text)
+        self.char_len += len(text)
+
+    def _push_break(self) -> None:
+        if not self.parts:
+            return
+        if not self.parts[-1].endswith("\n\n"):
+            if self.parts[-1].endswith("\n"):
+                self._push("\n")
+            else:
+                self._push("\n\n")
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        if t == "title":
+            self._in_title = True
+        if t in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t in ("h1", "h2", "h3") and not self.detected_title:
+            self._in_heading = True
+            self._heading_buf = []
+        if t in self._BLOCK_TAGS:
+            self._push_break()
+        elif t == "br":
+            self._push("\n")
+        elif t == "img":
+            src = attr_map.get("src", "").strip()
+            alt = attr_map.get("alt", "").strip()
+            if src:
+                self.images.append((src, alt, self.char_len))
+        elif t == "image":
+            src = (attr_map.get("href") or attr_map.get("xlink:href") or "").strip()
+            if src:
+                self.images.append((src, "", self.char_len))
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t == "title":
+            self._in_title = False
+        if t in self._SKIP_TAGS:
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if self._skip_depth > 0:
+            return
+        if t in ("h1", "h2", "h3") and self._in_heading:
+            cand = re.sub(r"\s+", " ", "".join(self._heading_buf)).strip()
+            if cand and not self.detected_title:
+                self.detected_title = cand[:120]
+            self._in_heading = False
+        if t in self._BLOCK_TAGS:
+            self._push_break()
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title and not self._title_buf:
+            clean_t = re.sub(r"\s+", " ", data).strip()
+            if clean_t:
+                self._title_buf.append(clean_t)
+        if self._skip_depth > 0:
+            return
+        if self._in_heading:
+            self._heading_buf.append(data)
+        self._push(data)
+
+    def get_text(self) -> str:
+        raw = "".join(self.parts).replace("\r\n", "\n").replace("\r", "\n")
+        lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in raw.split("\n")]
+        joined = "\n".join(lines)
+        return re.sub(r"\n{3,}", "\n\n", joined).strip()
+
+    def get_title(self) -> str:
+        if self.detected_title:
+            return self.detected_title
+        return re.sub(r"\s+", " ", " ".join(self._title_buf)).strip()[:120]
+
+
+def _xml_local(tag: str) -> str:
+    return tag.split("}", 1)[-1].lower() if "}" in tag else tag.lower()
+
+
+def extract_epub(
+    raw_bytes: bytes,
+    fallback_title: str = "Uploaded EPUB",
+) -> tuple[list[ParsedChapter], list[ExtractedImage], dict[str, str], str]:
+    """Parse an EPUB archive into chapters, embedded images, metadata, and combined text."""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(raw_bytes))
+    except zipfile.BadZipFile as exc:
+        raise ValueError("Invalid or corrupted EPUB file.") from exc
+
+    with zf:
+        names = set(zf.namelist())
+        lower_map = {n.lower(): n for n in names}
+
+        opf_path = ""
+        if "META-INF/container.xml" in names:
+            try:
+                c_root = ET.fromstring(zf.read("META-INF/container.xml"))
+                for elem in c_root.iter():
+                    if _xml_local(elem.tag) == "rootfile" and elem.attrib.get("full-path"):
+                        opf_path = elem.attrib["full-path"].strip()
+                        break
+            except Exception:
+                opf_path = ""
+        if not opf_path or opf_path not in names:
+            opf_cands = sorted(n for n in names if n.lower().endswith(".opf"))
+            opf_path = opf_cands[0] if opf_cands else ""
+
+        meta: dict[str, str] = {}
+        spine_paths: list[str] = []
+        if opf_path:
+            opf_dir = posixpath.dirname(opf_path)
+            try:
+                opf_root = ET.fromstring(zf.read(opf_path))
+                manifest: dict[str, tuple[str, str]] = {}
+                for elem in opf_root.iter():
+                    lt = _xml_local(elem.tag)
+                    if lt == "title" and (elem.text or "").strip() and "title" not in meta:
+                        meta["title"] = elem.text.strip()[:160]
+                    elif lt == "creator" and (elem.text or "").strip() and "author" not in meta:
+                        meta["author"] = elem.text.strip()[:120]
+                    elif lt == "description" and (elem.text or "").strip() and "description" not in meta:
+                        meta["description"] = re.sub(r"<[^>]+>", " ", elem.text).strip()[:600]
+                    elif lt == "item" and elem.attrib.get("id") and elem.attrib.get("href"):
+                        manifest[elem.attrib["id"]] = (
+                            unquote(elem.attrib["href"]).split("#", 1)[0],
+                            elem.attrib.get("media-type", ""),
+                        )
+                    elif lt == "itemref" and elem.attrib.get("idref"):
+                        idref = elem.attrib["idref"]
+                        if idref in manifest:
+                            href, mtype = manifest[idref]
+                            if "html" in mtype.lower() or href.lower().endswith((".xhtml", ".html", ".htm")):
+                                full = posixpath.normpath(posixpath.join(opf_dir, href)) if opf_dir else posixpath.normpath(href)
+                                spine_paths.append(full.lstrip("/"))
+            except Exception:
+                spine_paths = []
+
+        if not spine_paths:
+            spine_paths = sorted(
+                n for n in names if n.lower().endswith((".xhtml", ".html", ".htm"))
+            )
+
+        chapters: list[ParsedChapter] = []
+        images: list[ExtractedImage] = []
+        seen_hashes: set[str] = set()
+        full_parts: list[str] = []
+        global_offset = 0
+
+        for path in spine_paths:
+            actual = path if path in names else lower_map.get(path.lower(), "")
+            if not actual:
+                continue
+            try:
+                raw_html = zf.read(actual).decode("utf-8", errors="replace")
+            except Exception:
+                continue
+
+            parser = _EpubHTMLParser()
+            try:
+                parser.feed(raw_html)
+                parser.close()
+            except Exception:
+                continue
+
+            text = parser.get_text()
+            words = len(text.split())
+            chap_imgs: list[ExtractedImage] = []
+            chap_dir = posixpath.dirname(actual)
+
+            if len(images) < MAX_PDF_IMAGES:
+                for idx_img, (src, alt, rel_off) in enumerate(parser.images):
+                    if len(images) + len(chap_imgs) >= MAX_PDF_IMAGES:
+                        break
+                    clean_src = unquote(src).split("#", 1)[0].split("?", 1)[0]
+                    if not clean_src or clean_src.startswith(("http://", "https://", "data:")):
+                        continue
+                    img_zip_path = posixpath.normpath(posixpath.join(chap_dir, clean_src)).lstrip("/")
+                    actual_img = img_zip_path if img_zip_path in names else lower_map.get(img_zip_path.lower(), "")
+                    if not actual_img:
+                        continue
+                    try:
+                        img_data = zf.read(actual_img)
+                    except Exception:
+                        continue
+                    if len(img_data) < 60:
+                        continue
+                    ext = detect_image_ext(img_data)
+                    if not ext:
+                        continue
+                    digest = hashlib.sha256(img_data).hexdigest()
+                    if digest in seen_hashes:
+                        continue
+                    seen_hashes.add(digest)
+                    clamped_off = min(max(0, rel_off), max(0, len(text)))
+                    chap_imgs.append(
+                        ExtractedImage(
+                            page_number=len(chapters) + 1,
+                            index_on_page=idx_img,
+                            ext=ext,
+                            data=img_data,
+                            caption=alt[:240] or f"Chapter {len(chapters) + 1} illustration",
+                            text_offset=global_offset + clamped_off,
+                        )
+                    )
+
+            # Skip empty nav/cover fragments
+            if words < 15 and not chap_imgs:
+                continue
+            if not text.strip():
+                text = f"Illustrated section ({len(chap_imgs)} pictures)."
+                words = len(text.split())
+
+            chap_num = len(chapters) + 1
+            chap_title = parser.get_title() or f"{fallback_title} — Chapter {chap_num}"
+            chapters.append(
+                ParsedChapter(
+                    chapter_number=chap_num,
+                    title=chap_title,
+                    summary=make_summary(text),
+                    content=text,
+                    word_count=words,
+                )
+            )
+            images.extend(chap_imgs)
+            full_parts.append(text)
+            global_offset += len(text) + 2
+
+        if not chapters:
+            raise ValueError("No readable chapters could be extracted from EPUB file.")
+
+        return chapters, images, meta, "\n\n".join(full_parts)
+
+
+def parse_uploaded_book(
+    filename: str,
+    raw_bytes: bytes,
+    fallback_title: str = "Uploaded Book",
+) -> tuple[list[ParsedChapter], list[ExtractedImage], dict[str, str], str]:
+    """Unified upload parser supporting .epub (native chapters), .pdf, .txt, and .md."""
+    lower = (filename or "").lower()
+    if lower.endswith(".epub"):
+        return extract_epub(raw_bytes, fallback_title=fallback_title)
+    text, extracted_images = extract_file_with_images(filename, raw_bytes)
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    chapters = split_into_chapters(text, fallback_title=fallback_title)
+    return chapters, extracted_images, {}, normalized
+
+
 def extract_file_with_images(filename: str, raw_bytes: bytes) -> tuple[str, list[ExtractedImage]]:
-    """Extract text and embedded images (for PDFs) in a single pass."""
+    """Extract text and embedded images (for PDFs & EPUBs) in a single pass."""
     lower = filename.lower()
+    if lower.endswith(".epub"):
+        _chaps, images, _meta, combined = extract_epub(raw_bytes)
+        return combined, images
     if lower.endswith(".pdf"):
         reader = PdfReader(io.BytesIO(raw_bytes))
         pages: list[str] = []
@@ -124,7 +408,7 @@ def extract_file_with_images(filename: str, raw_bytes: bytes) -> tuple[str, list
             except UnicodeDecodeError:
                 continue
         return raw_bytes.decode("utf-8", errors="replace"), []
-    raise ValueError("Unsupported file type. Upload a .pdf, .txt, or .md file.")
+    raise ValueError("Unsupported file type. Upload a .pdf, .epub, .txt, or .md file.")
 
 
 def extract_text_from_file(filename: str, raw_bytes: bytes) -> str:

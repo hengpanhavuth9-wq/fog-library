@@ -7,6 +7,7 @@ import sqlite3
 import time
 
 from .embeddings import embedding_engine
+from .reranker import rerank_candidates
 
 STOPWORDS = {
     "a", "an", "and", "are", "as", "at", "be", "by", "did", "do", "does", "for",
@@ -115,6 +116,7 @@ def search_library(
     mode: str = "hybrid",
     respect_spoilers: bool = True,
     top_k: int = 6,
+    rerank: bool = True,
 ) -> dict:
     t0 = time.perf_counter()
     normalized_mode = mode if mode in {"hybrid", "semantic", "lexical"} else "hybrid"
@@ -295,7 +297,30 @@ def search_library(
             scored_items.append((rrf, cid))
 
     scored_items.sort(key=lambda x: x[0], reverse=True)
-    top_items = scored_items[:top_k]
+    rerank_meta = {"reranker": "none", "reranked_pool": 0, "rerank_ms": 0.0}
+    rerank_scores_map: dict[str, float] = {}
+
+    if normalized_mode == "hybrid" and rerank and len(scored_items) > 1:
+        pool_limit = max(top_k * 3, 18)
+        pool_items = scored_items[:pool_limit]
+        pool_candidates = [
+            {
+                "chunk_id": cid,
+                "content": eligible_by_id[cid]["content"],
+                "book_title": eligible_by_id[cid]["book_title"],
+                "chapter_title": eligible_by_id[cid]["chapter_title"],
+                "rrf_score": float(sc),
+                "vector_score": float(vector_scores.get(cid, 0.0)),
+                "bm25_score": float(bm25_scores.get(cid, 0.0)),
+            }
+            for sc, cid in pool_items
+        ]
+        reranked, rerank_meta = rerank_candidates(query, query_tokens, pool_candidates, top_k=top_k)
+        top_items = [(item["rrf_score"], item["chunk_id"]) for item in reranked]
+        rerank_scores_map = {item["chunk_id"]: float(item["rerank_score"]) for item in reranked}
+    else:
+        top_items = scored_items[:top_k]
+
     used_ids = {cid for _, cid in top_items}
 
     hits: list[dict] = []
@@ -322,6 +347,7 @@ def search_library(
                 "bm25_score": round(bm25_scores.get(cid, 0.0), 4),
                 "vector_score": round(vector_scores.get(cid, 0.0), 4),
                 "rrf_score": round(final_score, 5),
+                "rerank_score": round(rerank_scores_map.get(cid, 0.0), 5),
             }
         )
 
@@ -354,6 +380,9 @@ def search_library(
             "embedding_model": embedding_engine.model_name,
             "embedding_backend": embedding_engine.backend_kind,
             "query_tokens": query_tokens,
+            "reranker": rerank_meta["reranker"],
+            "reranked_pool": rerank_meta["reranked_pool"],
+            "rerank_ms": rerank_meta["rerank_ms"],
             "chunk_map": chunk_map_status,
         },
     }

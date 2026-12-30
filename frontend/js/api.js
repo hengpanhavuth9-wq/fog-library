@@ -64,6 +64,8 @@ async function consumeSSE(resp, callbacks) {
     if (eventType === "trace" && callbacks.onTrace) callbacks.onTrace(parsed);
     else if (eventType === "meta" && callbacks.onMeta) callbacks.onMeta(parsed);
     else if (eventType === "token" && callbacks.onToken) callbacks.onToken(parsed);
+    else if (eventType === "progress" && callbacks.onProgress) callbacks.onProgress(parsed);
+    else if (eventType === "error" && callbacks.onError) callbacks.onError(parsed);
     else if (eventType === "done" && callbacks.onDone) callbacks.onDone(parsed);
   };
 
@@ -119,12 +121,60 @@ export const api = {
     }),
   recentReading: () => request("/api/reading/recent"),
 
-  search: ({ q, bookId, chapterId, mode = "hybrid", limit = 6 }) => {
-    const params = new URLSearchParams({ q, mode, respect_spoilers: "true", limit: String(limit) });
+  search: ({ q, bookId, chapterId, mode = "hybrid", limit = 6, rerank = true }) => {
+    const params = new URLSearchParams({
+      q,
+      mode,
+      respect_spoilers: "true",
+      rerank: rerank ? "true" : "false",
+      limit: String(limit),
+    });
     if (bookId) params.set("book_id", bookId);
     if (chapterId) params.set("chapter_id", chapterId);
     return request(`/api/search?${params.toString()}`);
   },
+
+  listNotes: ({ bookId = "", chapterId = "", q = "" } = {}) => {
+    const params = new URLSearchParams();
+    if (bookId) params.set("book_id", bookId);
+    if (chapterId) params.set("chapter_id", chapterId);
+    if (q) params.set("q", q);
+    const qs = params.toString();
+    return request(`/api/notes${qs ? `?${qs}` : ""}`);
+  },
+  createNote: (bookId, chapterId, payload) =>
+    request(`/api/books/${encodeURIComponent(bookId)}/chapters/${encodeURIComponent(chapterId)}/notes`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateNote: (noteId, payload) =>
+    request(`/api/notes/${encodeURIComponent(noteId)}`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  deleteNote: (noteId) =>
+    request(`/api/notes/${encodeURIComponent(noteId)}`, { method: "DELETE" }),
+
+  getBookRecap: (bookId, payload = {}) =>
+    request(`/api/books/${encodeURIComponent(bookId)}/recap`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  startUploadJob: (formData) =>
+    request("/api/jobs/upload-book", { method: "POST", body: formData }),
+  startGutenbergJob: (payload) =>
+    request("/api/jobs/import-gutenberg", { method: "POST", body: JSON.stringify(payload) }),
+  async streamJob(jobId, { onProgress, onDone, onError }) {
+    const headers = {};
+    const token = getToken();
+    if (token) headers["X-Session-Token"] = token;
+    const resp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/stream`, { headers });
+    await consumeSSE(resp, { onProgress, onDone, onError });
+  },
+
+  runBenchmark: (topK = 5) =>
+    request(`/api/eval/benchmark?top_k=${encodeURIComponent(String(topK))}`),
 
   listConversations: () => request("/api/chat/conversations"),
   createConversation: (payload = {}) =>

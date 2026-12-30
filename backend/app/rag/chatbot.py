@@ -347,6 +347,7 @@ def build_transformer_chat_messages(
     target_book: dict | None = None,
     referenced_books: list[dict] | None = None,
     discovery_matches: list[dict] | None = None,
+    user_notes: list[dict] | None = None,
 ) -> list[dict[str, str]]:
     inventory = _format_bookshelf_inventory(books)
 
@@ -402,6 +403,16 @@ def build_transformer_chat_messages(
             for c in catalog_hits[:6]
         )
         evidence_sections.append("UNLOCKED CATALOG NOTES:\n" + cat_text)
+    if user_notes:
+        note_lines = []
+        for n in user_notes[:8]:
+            quote_part = f'Quote: "{n["quote"]}"' if n.get("quote") else ""
+            note_part = f"Note: {n['note']}" if n.get("note") else ""
+            detail = " — ".join(p for p in (quote_part, note_part) if p)
+            note_lines.append(f"- {n['book_title']} Ch. {n['chapter_number']}: {detail}")
+        evidence_sections.append(
+            "READER'S PERSONAL NOTES & HIGHLIGHTS (SPOILER-SAFE):\n" + "\n".join(note_lines)
+        )
 
     system_prompt = (
         "You are The Fog Librarian, a warm, perceptive AI reading assistant powered by a Transformer language model. "
@@ -451,7 +462,19 @@ def synthesize_offline_chat_reply(
     target_book: dict | None = None,
     referenced_books: list[dict] | None = None,
     discovery_matches: list[dict] | None = None,
+    user_notes: list[dict] | None = None,
 ) -> str:
+    if user_notes and _NOTES_QUERY_RE.search(user_message or ""):
+        lines = []
+        for n in user_notes[:8]:
+            parts = []
+            if n.get("quote"):
+                parts.append(f'"{n["quote"]}"')
+            if n.get("note"):
+                parts.append(f"— {n['note']}")
+            lines.append(f"- **{n['book_title']}** (Ch. {n['chapter_number']}): {' '.join(parts)}")
+        return "Here are your matching spoiler-safe highlights and notes:\n\n" + "\n".join(lines)
+
     if intent == "reading_progress":
         ps = progress_summary or {"books_started": 0, "total_chapters_read": 0, "entries": []}
         if not ps["entries"]:
@@ -542,6 +565,71 @@ def _architecture_label(provider_label: str) -> str:
     return "Hybrid RAG + Extractive"
 
 
+_NOTES_QUERY_RE = re.compile(
+    r"\b(my notes?|my highlights?|highlighted|saved notes?|annotations?|what did i highlight|what did i note)\b",
+    re.IGNORECASE,
+)
+
+
+def _fetch_relevant_notes(
+    conn: sqlite3.Connection,
+    user_id: str | None,
+    user_message: str,
+    books: list[dict],
+    book_id: str | None,
+    referenced_books: list[dict],
+    limit: int = 8,
+) -> list[dict]:
+    if not user_id:
+        return []
+    book_map = {b["id"]: b for b in books}
+    scope_ids: list[str] = []
+    if book_id:
+        scope_ids = [book_id]
+    elif referenced_books:
+        scope_ids = [b["id"] for b in referenced_books if b.get("id")]
+
+    clauses = ["n.user_id = ?"]
+    params: list[object] = [user_id]
+    if scope_ids:
+        marks = ",".join("?" * len(scope_ids))
+        clauses.append(f"n.book_id IN ({marks})")
+        params.extend(scope_ids)
+
+    try:
+        rows = conn.execute(
+            f"""
+            SELECT n.id, n.book_id, n.chapter_id, n.chapter_number, n.quote, n.note, n.color,
+                   n.updated_at, b.title AS book_title
+            FROM reading_notes n
+            JOIN books b ON b.id = n.book_id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY n.updated_at DESC
+            LIMIT 60
+            """,
+            params,
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+
+    if not rows:
+        return []
+
+    msg_tokens = set(re.findall(r"[^\W_]{2,}", (user_message or "").lower()))
+    is_notes_query = bool(_NOTES_QUERY_RE.search(user_message or ""))
+    scored: list[tuple[int, int, dict]] = []
+    for idx, r in enumerate(rows):
+        b = book_map.get(r["book_id"])
+        if b and b.get("spoiler_shield_enabled") and int(r["chapter_number"]) > int(b.get("current_chapter") or 0):
+            continue
+        hay = f"{r['book_title']} {r['quote']} {r['note']}".lower()
+        overlap = sum(1 for tok in msg_tokens if tok in hay)
+        if overlap > 0 or is_notes_query:
+            scored.append((overlap, -idx, dict(r)))
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [item[2] for item in scored[:limit]]
+
+
 def prepare_chat_turn(
     conn: sqlite3.Connection,
     user_id: str | None,
@@ -627,6 +715,15 @@ def prepare_chat_turn(
                     h["citation"] = f"C{idx}"
                 search_res["hits"] = combined[:top_k]
 
+    user_notes = _fetch_relevant_notes(
+        conn=conn,
+        user_id=user_id,
+        user_message=user_message,
+        books=books,
+        book_id=book_id,
+        referenced_books=referenced_books,
+    )
+
     return {
         "intent": intent,
         "target_book": target_book,
@@ -634,6 +731,7 @@ def prepare_chat_turn(
         "progress_summary": progress_summary,
         "search_res": search_res,
         "discovery_matches": discovery_matches,
+        "user_notes": user_notes,
         "effective_scope_label": effective_scope_label,
     }
 
@@ -681,6 +779,7 @@ async def stream_chat_turn(
     progress_summary = prepared["progress_summary"]
     search_res = prepared["search_res"]
     discovery_matches = prepared["discovery_matches"]
+    user_notes = prepared.get("user_notes") or []
     effective_scope_label = prepared["effective_scope_label"]
 
     yield "trace", {
@@ -713,6 +812,7 @@ async def stream_chat_turn(
         target_book=target_book,
         referenced_books=referenced_books,
         discovery_matches=discovery_matches,
+        user_notes=user_notes,
     )
 
     if provider == "ollama" and model:
@@ -779,6 +879,7 @@ async def stream_chat_turn(
             target_book=target_book,
             referenced_books=referenced_books,
             discovery_matches=discovery_matches,
+            user_notes=user_notes,
         )
 
     yield "meta", {

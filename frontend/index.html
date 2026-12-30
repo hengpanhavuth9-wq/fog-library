@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <title>The Fog Library — AI Books &amp; Reading Assistant</title>
-  <link rel="icon" type="image/png" href="/assets/logo.png?v=20261216b">
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+Khmer:wght@400;500;600&display=swap">
-  <link rel="stylesheet" href="/css/styles.css?v=20261216b">
+  <link rel="icon" type="image/png" href="/assets/logo.png?v=20261230a">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=Lora:ital,wght@0,400;0,600;1,400&family=Noto+Sans+Khmer:wght@400;500;600&display=swap">
+  <link rel="stylesheet" href="/css/styles.css?v=20261230a">
 </head>
 <body>
   <!-- LOGIN / SIGN UP FIRST SCREEN -->
@@ -14,7 +14,7 @@
     <div class="auth-card">
       <div class="auth-brand">
         <span class="brand-glyph" aria-hidden="true">
-          <img src="/assets/logo.png?v=20261216b" alt="The Fog Library logo" class="brand-logo" width="40" height="40" style="width:40px;height:40px;object-fit:contain;display:block">
+          <img src="/assets/logo.png?v=20261230a" alt="The Fog Library logo" class="brand-logo" width="40" height="40" style="width:40px;height:40px;object-fit:contain;display:block">
         </span>
         <div>
           <h1>The Fog Library</h1>
@@ -56,7 +56,7 @@
       <div class="sidebar-top">
         <button type="button" id="brandHomeBtn" class="sidebar-brand" title="New chat">
           <span class="brand-glyph sm" aria-hidden="true">
-            <img src="/assets/logo.png?v=20261216b" alt="The Fog Library logo" class="brand-logo" width="24" height="24" style="width:24px;height:24px;object-fit:contain;display:block">
+            <img src="/assets/logo.png?v=20261230a" alt="The Fog Library logo" class="brand-logo" width="24" height="24" style="width:24px;height:24px;object-fit:contain;display:block">
           </span>
           <span class="brand-text">Fog Library</span>
         </button>
@@ -252,13 +252,61 @@
           </div>
           <div class="row">
             <button type="button" id="readerBookmarkBtn" class="btn-ghost sm" hidden></button>
+            <button type="button" id="readerRecapBtn" class="btn-ghost sm" title="Spoiler-safe recap up to your bookmark">Recap</button>
+            <button type="button" id="readerNotesBtn" class="btn-ghost sm" title="Highlights &amp; notes">Notes</button>
             <button type="button" id="readerAskChapBtn" class="btn-primary sm">Ask AI About Chapter</button>
             <button type="button" id="readerGlossaryBtn" class="btn-ghost sm">Glossary</button>
             <button type="button" id="readerAddChapBtn" class="btn-ghost sm">+ Chapter</button>
             <button type="button" id="readerAddImgBtn" class="btn-ghost sm">+ Image</button>
-            <button type="button" id="fontDecBtn" class="icon-btn" title="Smaller text">A-</button>
-            <button type="button" id="fontIncBtn" class="icon-btn" title="Larger text">A+</button>
+            <div class="reader-tts-wrap">
+              <button type="button" id="readerTtsBtn" class="btn-ghost sm" title="Read chapter aloud">Listen</button>
+              <div id="readerTtsBar" class="tts-bar" hidden>
+                <button type="button" id="ttsPlayPauseBtn" class="icon-btn sm" title="Play / Pause">⏸</button>
+                <button type="button" id="ttsStopBtn" class="icon-btn sm" title="Stop">■</button>
+                <select id="ttsRateSelect" class="pill-select subtle" aria-label="Reading speed">
+                  <option value="0.8">0.8×</option>
+                  <option value="1" selected>1×</option>
+                  <option value="1.25">1.25×</option>
+                  <option value="1.5">1.5×</option>
+                </select>
+              </div>
+            </div>
+            <div class="reader-typo-wrap">
+              <button type="button" id="readerTypoBtn" class="btn-ghost sm" title="Reading typography">Aa</button>
+              <div id="readerTypoPopover" class="typo-popover" hidden>
+                <div class="row between">
+                  <span class="muted small">Size</span>
+                  <div class="row">
+                    <button type="button" id="fontDecBtn" class="icon-btn" title="Smaller text">A-</button>
+                    <span id="typoSizeVal" class="small">17px</span>
+                    <button type="button" id="fontIncBtn" class="icon-btn" title="Larger text">A+</button>
+                  </div>
+                </div>
+                <div class="row between">
+                  <span class="muted small">Font</span>
+                  <div class="seg-tabs compact">
+                    <button type="button" id="typoSansBtn" class="seg-btn active">Sans</button>
+                    <button type="button" id="typoSerifBtn" class="seg-btn">Serif</button>
+                  </div>
+                </div>
+                <div class="row between">
+                  <span class="muted small">Spacing</span>
+                  <div class="seg-tabs compact">
+                    <button type="button" id="typoLineCompact" class="seg-btn">Tight</button>
+                    <button type="button" id="typoLineCozy" class="seg-btn active">Cozy</button>
+                    <button type="button" id="typoLineAiry" class="seg-btn">Airy</button>
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
+        </div>
+
+        <div id="selectionPopover" class="selection-popover" hidden>
+          <button type="button" class="sel-swatch hl-amber" data-hl-color="amber" title="Highlight amber"></button>
+          <button type="button" class="sel-swatch hl-blue" data-hl-color="blue" title="Highlight blue"></button>
+          <button type="button" class="sel-swatch hl-green" data-hl-color="green" title="Highlight green"></button>
+          <button type="button" id="selAddNoteBtn" class="sel-action-btn">+ Note</button>
         </div>
 
         <div id="readerContentWrap" class="reader-content-wrap"></div>
@@ -322,7 +370,7 @@
     </div>
 
     <form id="uploadBookForm" class="stack-form">
-      <label><span>Book file (.pdf, .txt, .md)</span><input type="file" id="uploadFileInput" accept=".pdf,.txt,.md,.markdown" required></label>
+      <label><span>Book file (.pdf, .epub, .txt, .md)</span><input type="file" id="uploadFileInput" accept=".pdf,.epub,.txt,.md,.markdown" required></label>
       <div class="two-col">
         <label><span>Title (optional)</span><input type="text" id="uploadTitleInput" placeholder="Auto from filename"></label>
         <label><span>Author</span><input type="text" id="uploadAuthorInput" placeholder="Author name"></label>
@@ -330,6 +378,10 @@
       <div class="two-col">
         <label><span>Genre</span><input type="text" id="uploadGenreInput" placeholder="e.g. Novel, Coursework"></label>
         <label><span>Description</span><input type="text" id="uploadDescInput" placeholder="Short summary"></label>
+      </div>
+      <div id="uploadProgressWrap" class="job-progress-wrap" hidden>
+        <div class="job-progress-head"><span id="uploadProgressMsg" class="small muted">Uploading…</span><strong id="uploadProgressPct" class="small">0%</strong></div>
+        <div class="job-progress-track"><div id="uploadProgressBar" class="job-progress-fill" style="width:0%"></div></div>
       </div>
       <p id="uploadErr" class="err"></p>
       <div class="row end">
@@ -369,6 +421,10 @@
       <div class="two-col">
         <label><span>Custom Title (optional)</span><input type="text" id="gutenbergTitleInput" placeholder="Auto-detected"></label>
         <label><span>Custom Author (optional)</span><input type="text" id="gutenbergAuthorInput" placeholder="Auto-detected"></label>
+      </div>
+      <div id="gutenbergProgressWrap" class="job-progress-wrap" hidden>
+        <div class="job-progress-head"><span id="gutenbergProgressMsg" class="small muted">Starting import…</span><strong id="gutenbergProgressPct" class="small">0%</strong></div>
+        <div class="job-progress-track"><div id="gutenbergProgressBar" class="job-progress-fill" style="width:0%"></div></div>
       </div>
       <p id="gutenbergErr" class="err"></p>
       <div class="row end">
@@ -434,6 +490,51 @@
     </div>
   </dialog>
 
+  <!-- MODAL: SPOILER-SAFE RECAP -->
+  <dialog id="recapModal" class="modal wide">
+    <div class="modal-head">
+      <div>
+        <h3 id="recapTitle">Previously On…</h3>
+        <p id="recapScopeLine" class="muted small"></p>
+      </div>
+      <div class="row">
+        <button type="button" id="recapRegenBtn" class="btn-ghost sm">Regenerate</button>
+        <button type="button" class="icon-btn" data-close="recapModal">✕</button>
+      </div>
+    </div>
+    <div id="recapBody" class="stack-form">
+      <p class="muted">Generating spoiler-safe recap…</p>
+    </div>
+  </dialog>
+
+  <!-- MODAL: HIGHLIGHTS & PERSONAL NOTES -->
+  <dialog id="notesModal" class="modal wide">
+    <div class="modal-head">
+      <h3 id="notesModalTitle">Highlights &amp; Notes</h3>
+      <button type="button" class="icon-btn" data-close="notesModal">✕</button>
+    </div>
+    <div class="seg-tabs" style="margin-bottom:12px">
+      <button type="button" id="notesTabChapter" class="seg-btn active">This Chapter</button>
+      <button type="button" id="notesTabBook" class="seg-btn">All in Book</button>
+    </div>
+    <form id="addNoteForm" class="stack-form note-form-box">
+      <input type="hidden" id="noteStartInput" value="0">
+      <input type="hidden" id="noteEndInput" value="0">
+      <label><span>Highlighted quote (optional)</span><textarea id="noteQuoteInput" rows="2" placeholder="Select text in the chapter or paste a quote…"></textarea></label>
+      <label><span>Your note</span><textarea id="noteTextInput" rows="2" placeholder="Write a thought or takeaway…"></textarea></label>
+      <div class="row between">
+        <div class="row">
+          <button type="button" class="sel-swatch hl-amber active" data-note-color="amber" title="Amber"></button>
+          <button type="button" class="sel-swatch hl-blue" data-note-color="blue" title="Blue"></button>
+          <button type="button" class="sel-swatch hl-green" data-note-color="green" title="Green"></button>
+        </div>
+        <button type="submit" id="saveNoteBtn" class="btn-primary sm">Save Note</button>
+      </div>
+      <p id="noteErr" class="err"></p>
+    </form>
+    <div id="notesListBody" class="notes-list"></div>
+  </dialog>
+
   <!-- MODAL: MODEL SETTINGS -->
   <dialog id="settingsModal" class="modal">
     <div class="modal-head">
@@ -470,7 +571,9 @@
           </div>
           <div class="row">
             <button type="button" id="refreshModelsBtn" class="btn-ghost sm">Refresh Local Models</button>
+            <button type="button" id="runBenchmarkBtn" class="btn-ghost sm">Run RAG Benchmark</button>
           </div>
+          <div id="benchmarkResultsBox" class="bench-box" hidden></div>
         </div>
       </details>
 
@@ -496,6 +599,6 @@
     </div>
   </dialog>
 
-  <script type="module" src="/js/app.js?v=20261216b"></script>
+  <script type="module" src="/js/app.js?v=20261230a"></script>
 </body>
 </html>

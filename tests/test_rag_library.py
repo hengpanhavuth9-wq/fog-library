@@ -1008,3 +1008,212 @@ def test_recent_reading_batched_query(client: TestClient):
     unread = next(i for i in items if i["book_id"] == "book_frankenstein")
     assert unread["last_chapter_number"] == 1
     assert unread["last_read_at"] is None
+
+
+def test_reranker_improves_or_preserves_hybrid_ranking_and_trace(client: TestClient):
+    headers = _auth_headers(client)
+    res_on = client.get(
+        "/api/search",
+        params={"q": "supreme excellence without fighting", "mode": "hybrid", "rerank": "true"},
+        headers=headers,
+    )
+    assert res_on.status_code == 200
+    d_on = res_on.json()
+    assert d_on["trace"]["reranker"] == "pairwise-hybrid-v1"
+    assert d_on["trace"]["reranked_pool"] >= 1
+    assert d_on["hits"]
+    assert all("rerank_score" in h and h["rerank_score"] > 0 for h in d_on["hits"])
+
+    res_off = client.get(
+        "/api/search",
+        params={"q": "supreme excellence without fighting", "mode": "hybrid", "rerank": "false"},
+        headers=headers,
+    )
+    assert res_off.status_code == 200
+    d_off = res_off.json()
+    assert d_off["trace"]["reranker"] == "none"
+    assert all(h["rerank_score"] == 0.0 for h in d_off["hits"])
+
+
+def test_epub_upload_extracts_chapters_and_images(client: TestClient):
+    import base64
+    import io
+    import zipfile
+
+    headers = _auth_headers(client)
+    png_bytes = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("mimetype", "application/epub+zip")
+        zf.writestr(
+            "META-INF/container.xml",
+            '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+            '</container>',
+        )
+        zf.writestr(
+            "OEBPS/content.opf",
+            '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="3.0">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/">'
+            '<dc:title>Mekong Signal</dc:title><dc:creator>Sokha</dc:creator>'
+            '</metadata><manifest>'
+            '<item id="ch1" href="text/ch1.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="ch2" href="text/ch2.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="img1" href="images/map.png" media-type="image/png"/>'
+            '</manifest><spine><itemref idref="ch1"/><itemref idref="ch2"/></spine></package>',
+        )
+        zf.writestr(
+            "OEBPS/text/ch1.xhtml",
+            '<html><body><h1>Arrival at the Lantern Pier</h1>'
+            '<p>The night ferry drifted past Phnom Penh while rain traced bright silver patterns on the brass lantern compass.</p>'
+            '<p>Sokha unfolded a river chart showing forgotten stone docks along the Tonle Sap channel.</p>'
+            '<img src="../images/map.png" alt="River map"/></body></html>',
+        )
+        zf.writestr(
+            "OEBPS/text/ch2.xhtml",
+            '<html><body><h1>The Observatory Key</h1>'
+            '<p>Inside the old cedar library stood a bronze astrolabe tuned to monsoon starlight and archival index cards.</p>'
+            '<p>Every brass dial clicked softly when a reader whispered the correct chapter citation.</p></body></html>',
+        )
+        zf.writestr("OEBPS/images/map.png", png_bytes)
+
+    up = client.post(
+        "/api/books/upload",
+        files={"file": ("mekong_signal.epub", buf.getvalue(), "application/epub+zip")},
+        data={"genre": "Mystery"},
+        headers=headers,
+    )
+    assert up.status_code == 201
+    data = up.json()
+    book_id = data["book_id"]
+    assert data["title"] == "Mekong Signal"
+    assert data["author"] == "Sokha"
+    assert data["chapters_created"] == 2
+    assert data["images_extracted"] == 1
+
+    ch_list = client.get(f"/api/books/{book_id}/chapters", headers=headers).json()["chapters"]
+    assert ch_list[0]["title"] == "Arrival at the Lantern Pier"
+    assert ch_list[1]["title"] == "The Observatory Key"
+
+    ch1 = client.get(f"/api/books/{book_id}/chapters/{ch_list[0]['id']}", headers=headers).json()["chapter"]
+    assert len(ch1["images"]) == 1
+    assert ch1["images"][0]["caption"] == "River map"
+    media_res = client.get(ch1["images"][0]["image_url"])
+    assert media_res.status_code == 200
+
+    s_res = client.get("/api/search", params={"q": "bronze astrolabe monsoon starlight", "book_id": book_id}, headers=headers)
+    assert s_res.status_code == 200
+    assert any(h["chapter_number"] == 2 for h in s_res.json()["hits"])
+
+
+def test_reading_notes_crud_and_ai_chat_recall(client: TestClient):
+    import json
+
+    headers = _auth_headers(client)
+    ch1 = client.get("/api/books/book_art_of_war/chapters", headers=headers).json()["chapters"][0]
+
+    created = client.post(
+        f"/api/books/book_art_of_war/chapters/{ch1['id']}/notes",
+        json={
+            "quote": "The art of war is of vital importance to the State.",
+            "note": "Remember this core thesis for the midterm exam!",
+            "char_start": 0,
+            "char_end": 50,
+            "color": "blue",
+        },
+        headers=headers,
+    )
+    assert created.status_code == 201
+    note_id = created.json()["note"]["id"]
+    assert created.json()["note"]["color"] == "blue"
+
+    listed = client.get("/api/notes", params={"book_id": "book_art_of_war"}, headers=headers)
+    assert listed.status_code == 200
+    assert any(n["id"] == note_id for n in listed.json()["notes"])
+
+    upd = client.put(
+        f"/api/notes/{note_id}",
+        json={"note": "Key thesis for midterm and essay!", "color": "green"},
+        headers=headers,
+    )
+    assert upd.status_code == 200
+    assert upd.json()["color"] == "green"
+
+    # Ask the AI Librarian offline about personal highlights/notes
+    conv = client.post("/api/chat/conversations", json={"book_id": "book_art_of_war"}, headers=headers).json()["conversation"]
+    stream_res = client.post(
+        f"/api/chat/conversations/{conv['id']}/messages/stream",
+        json={"message": "What did I highlight in my notes?", "book_id": "book_art_of_war", "provider": "extractive"},
+        headers=headers,
+    )
+    assert stream_res.status_code == 200
+    assert "midterm and essay" in stream_res.text or "vital importance" in stream_res.text
+
+    deleted = client.delete(f"/api/notes/{note_id}", headers=headers)
+    assert deleted.status_code == 200
+    listed_after = client.get("/api/notes", params={"book_id": "book_art_of_war"}, headers=headers).json()["notes"]
+    assert all(n["id"] != note_id for n in listed_after)
+
+
+def test_spoiler_safe_book_recap_respects_bookmark(client: TestClient):
+    headers = _auth_headers(client)
+    res = client.post(
+        "/api/books/book_lotm_v1/recap",
+        json={"language": "English", "provider": "extractive"},
+        headers=headers,
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["up_to_chapter"] == 2
+    assert data["spoiler_shield_enabled"] is True
+    assert len(data["chapter_highlights"]) == 2
+    assert "ince zangwill" not in data["recap"].lower()
+    assert "megose" not in data["recap"].lower()
+    assert len(data["characters"]) >= 1
+
+
+def test_background_upload_job_and_sse_stream(client: TestClient):
+    import json
+
+    headers = _auth_headers(client)
+    sample = (
+        b"# Chapter 1: Harbor Lights\n"
+        b"Signal lamps flickered over the harbor as librarians indexed new volumes into the catalog.\n\n"
+        b"# Chapter 2: Archive Bell\n"
+        b"At dusk the copper archive bell rang twice across the courtyard.\n"
+    )
+    start = client.post(
+        "/api/jobs/upload-book",
+        files={"file": ("harbor_notes.md", sample, "text/markdown")},
+        data={"title": "Harbor Notes", "author": "Reader", "genre": "Notes"},
+        headers=headers,
+    )
+    assert start.status_code == 202
+    job_id = start.json()["job_id"]
+
+    stream = client.get(f"/api/jobs/{job_id}/stream", headers=headers)
+    assert stream.status_code == 200
+    assert "event: done" in stream.text
+    done_book_id = None
+    for block in stream.text.strip().split("\n\n"):
+        if block.startswith("event: done"):
+            for line in block.splitlines():
+                if line.startswith("data:"):
+                    done_book_id = json.loads(line[5:].strip())["result"]["book_id"]
+    assert done_book_id
+    bk = client.get(f"/api/books/{done_book_id}", headers=headers)
+    assert bk.status_code == 200
+    assert bk.json()["book"]["chapter_count"] == 2
+
+
+def test_rag_eval_benchmark_endpoint_zero_spoiler_leaks(client: TestClient):
+    res = client.get("/api/eval/benchmark", params={"top_k": 5})
+    assert res.status_code == 200
+    data = res.json()
+    assert set(data["modes"].keys()) == {"lexical", "semantic", "hybrid_rrf", "hybrid_rerank"}
+    for m_name, metrics in data["modes"].items():
+        assert metrics["spoiler_leak_rate"] == 0.0, f"Spoiler leak in {m_name}"
+        assert metrics["spoiler_leaks"] == 0
+    assert data["modes"]["hybrid_rerank"]["recall_at_k"] > 0.5

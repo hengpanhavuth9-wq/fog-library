@@ -34,14 +34,18 @@ from .config import settings, FRONTEND_DIR, DATA_DIR
 from .db import db_session, init_db
 from .gutenberg import parse_metadata, split_gutenberg_book
 from .gutenberg_images import import_illustrations_for_book
+from .jobs import ingest_uploaded_book_bytes, job_manager
 from .rag.chatbot import _extract_books_from_text, classify_user_intent, prepare_chat_turn, stream_chat_turn
-from .rag.chunker import detect_image_ext, extract_file_with_images, make_summary, split_into_chapters
+from .rag.chunker import detect_image_ext, make_summary
 from .rag.embeddings import embedding_engine
+from .rag.eval_bench import run_rag_benchmark
 from .rag.generator import detect_ollama, generate_answer, stream_answer
+from .rag.recap import generate_book_recap, prepare_recap_context
 from .rag.retriever import get_user_progress_map, search_library
 from .seed import index_chapter_chunks, seed_database
 
 MAX_BOOK_UPLOAD_BYTES = 50 * 1024 * 1024
+ALLOWED_BOOK_EXTENSIONS = (".pdf", ".epub", ".txt", ".md", ".markdown")
 
 
 @asynccontextmanager
@@ -501,140 +505,20 @@ async def upload_book(
     if len(raw_bytes) > MAX_BOOK_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="Uploaded file exceeds the 50 MB limit.")
     try:
-        text, extracted_images = extract_file_with_images(file.filename or "book.txt", raw_bytes)
+        return ingest_uploaded_book_bytes(
+            conn=conn,
+            filename=file.filename or "book.txt",
+            raw_bytes=raw_bytes,
+            title=title,
+            author=author,
+            genre=genre,
+            description=description,
+            media_dir=_get_media_dir(),
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Could not read uploaded file: {exc}") from exc
-
-    clean_title = title.strip() or re.sub(r"\.[^.]+$", "", file.filename or "Uploaded Book")
-    parsed_chapters = split_into_chapters(text, fallback_title=clean_title)
-    if not parsed_chapters:
-        raise HTTPException(status_code=400, detail="No readable text could be extracted from file.")
-
-    book_id = f"book_{uuid.uuid4().hex[:10]}"
-    now = utc_now_iso()
-    desc = description.strip() or make_summary(parsed_chapters[0].content, max_chars=260)
-    suggested = [
-        f"What happens in Chapter 1 of {clean_title}?",
-        f"Summarize the main ideas in {clean_title}.",
-    ]
-    conn.execute(
-        """
-        INSERT INTO books (
-            id, slug, title, author, subtitle, genre, cover_accent, description,
-            is_seed, has_pathway, pathway_json, suggested_questions_json,
-            default_bookmark, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, '#4b3b6b', ?, 0, 1, '[]', ?, ?, ?)
-        """,
-        (
-            book_id,
-            _slugify(clean_title),
-            clean_title,
-            author.strip() or "Uploaded Author",
-            f"Imported from {file.filename}",
-            genre.strip() or "Uploaded Book",
-            desc,
-            json.dumps(suggested),
-            None,
-            now,
-        ),
-    )
-
-    normalized_text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
-    search_cursor = 0
-    chap_records: list[tuple[str, int, int, int]] = []
-    total_chunks = 0
-    for ch in parsed_chapters:
-        chap_id = f"{book_id}_ch{ch.chapter_number}_{uuid.uuid4().hex[:4]}"
-        snippet = ch.content[:120].strip()
-        pos = normalized_text.find(snippet, search_cursor) if snippet else -1
-        if pos < 0:
-            pos = search_cursor
-        end_pos = pos + len(ch.content)
-        search_cursor = min(len(normalized_text), max(search_cursor, end_pos))
-        chap_records.append((chap_id, ch.chapter_number, pos, max(pos + 1, end_pos)))
-
-        conn.execute(
-            """
-            INSERT INTO chapters (
-                id, book_id, chapter_number, title, summary, content, word_count, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                chap_id,
-                book_id,
-                ch.chapter_number,
-                ch.title,
-                ch.summary,
-                ch.content,
-                ch.word_count,
-                now,
-            ),
-        )
-        total_chunks += index_chapter_chunks(
-            conn,
-            book_id=book_id,
-            chapter_id=chap_id,
-            chapter_number=ch.chapter_number,
-            chapter_title=ch.title,
-            content=ch.content,
-            embed_now=False,
-        )
-
-    saved_images = 0
-    if extracted_images and chap_records:
-        book_media_dir = _get_media_dir() / book_id
-        book_media_dir.mkdir(parents=True, exist_ok=True)
-        first_cover_url = ""
-        per_chap_sort: dict[str, int] = {}
-        for img in extracted_images:
-            target = chap_records[-1]
-            for rec in chap_records:
-                if img.text_offset <= rec[3]:
-                    target = rec
-                    break
-            target_cid, _chnum, c_start, c_end = target
-            span = max(1, c_end - c_start)
-            placement = min(0.95, max(0.05, round((img.text_offset - c_start) / span, 3)))
-            fname = f"p{img.page_number}_i{img.index_on_page}_{uuid.uuid4().hex[:6]}.{img.ext}"
-            (book_media_dir / fname).write_bytes(img.data)
-            url = f"/media/{book_id}/{fname}"
-            if not first_cover_url:
-                first_cover_url = url
-            sort_idx = per_chap_sort.get(target_cid, 0)
-            per_chap_sort[target_cid] = sort_idx + 1
-            conn.execute(
-                """
-                INSERT INTO chapter_images (
-                    id, book_id, chapter_id, image_url, caption, page_number, placement_ratio, sort_order, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    f"img_{uuid.uuid4().hex[:12]}",
-                    book_id,
-                    target_cid,
-                    url,
-                    img.caption,
-                    img.page_number,
-                    placement,
-                    sort_idx,
-                    now,
-                ),
-            )
-            saved_images += 1
-        if first_cover_url:
-            conn.execute("UPDATE books SET cover_url = ? WHERE id = ?", (first_cover_url, book_id))
-
-    embedding_engine.ensure_corpus_embeddings(conn)
-
-    return {
-        "book_id": book_id,
-        "title": clean_title,
-        "chapters_created": len(parsed_chapters),
-        "chunks_indexed": total_chunks,
-        "images_extracted": saved_images,
-    }
 
 
 @app.delete("/api/books/{book_id}")
@@ -1254,6 +1138,7 @@ def api_search(
     chapter_id: str | None = Query(default=None),
     mode: str = Query(default="hybrid"),
     respect_spoilers: bool = Query(default=True),
+    rerank: bool = Query(default=True),
     limit: int = Query(default=6, ge=1, le=20),
     conn: sqlite3.Connection = Depends(get_db),
     user: dict | None = Depends(get_optional_user),
@@ -1267,7 +1152,308 @@ def api_search(
         mode=mode,
         respect_spoilers=respect_spoilers,
         top_k=limit,
+        rerank=rerank,
     )
+
+
+# --- Highlights & Personal Reading Notes ---
+
+class CreateNoteRequest(BaseModel):
+    quote: str = Field(default="", max_length=2000)
+    note: str = Field(default="", max_length=4000)
+    char_start: int = Field(default=0, ge=0)
+    char_end: int = Field(default=0, ge=0)
+    color: str = Field(default="amber", max_length=20)
+
+
+class UpdateNoteRequest(BaseModel):
+    note: str = Field(default="", max_length=4000)
+    color: str = Field(default="amber", max_length=20)
+
+
+class RecapRequest(BaseModel):
+    language: str = Field(default="English", max_length=40)
+    provider: str = Field(default="auto", max_length=40)
+    ollama_base_url: str | None = Field(default=None, max_length=240)
+    ollama_model: str | None = Field(default=None, max_length=120)
+    gemini_api_key: str | None = Field(default=None, max_length=240)
+    openai_api_key: str | None = Field(default=None, max_length=240)
+
+
+_ALLOWED_NOTE_COLORS = {"amber", "blue", "green"}
+
+
+@app.get("/api/notes")
+def list_notes(
+    book_id: str | None = Query(default=None),
+    chapter_id: str | None = Query(default=None),
+    q: str | None = Query(default=None),
+    conn: sqlite3.Connection = Depends(get_db),
+    user: dict = Depends(get_required_user),
+):
+    clauses = ["n.user_id = ?"]
+    params: list[object] = [user["id"]]
+    if book_id:
+        clauses.append("n.book_id = ?")
+        params.append(book_id)
+    if chapter_id:
+        clauses.append("n.chapter_id = ?")
+        params.append(chapter_id)
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        clauses.append("(n.quote LIKE ? OR n.note LIKE ?)")
+        params.extend([like, like])
+
+    rows = conn.execute(
+        f"""
+        SELECT n.id, n.book_id, n.chapter_id, n.chapter_number, n.quote, n.note,
+               n.char_start, n.char_end, n.color, n.created_at, n.updated_at,
+               b.title AS book_title, c.title AS chapter_title
+        FROM reading_notes n
+        JOIN books b ON b.id = n.book_id
+        JOIN chapters c ON c.id = n.chapter_id
+        WHERE {' AND '.join(clauses)}
+        ORDER BY n.chapter_number ASC, n.char_start ASC, n.created_at DESC
+        """,
+        params,
+    ).fetchall()
+    return {"notes": [dict(r) for r in rows]}
+
+
+@app.post("/api/books/{book_id}/chapters/{chapter_id}/notes", status_code=201)
+def create_note(
+    book_id: str,
+    chapter_id: str,
+    payload: CreateNoteRequest,
+    conn: sqlite3.Connection = Depends(get_db),
+    user: dict = Depends(get_required_user),
+):
+    if not payload.quote.strip() and not payload.note.strip():
+        raise HTTPException(status_code=400, detail="Provide either a highlighted quote or a note.")
+    ch = conn.execute(
+        "SELECT id, chapter_number, title FROM chapters WHERE id = ? AND book_id = ?",
+        (chapter_id, book_id),
+    ).fetchone()
+    if not ch:
+        raise HTTPException(status_code=404, detail="Chapter not found.")
+    color = payload.color.strip().lower()
+    if color not in _ALLOWED_NOTE_COLORS:
+        color = "amber"
+    note_id = f"note_{uuid.uuid4().hex[:12]}"
+    now = utc_now_iso()
+    start = int(payload.char_start)
+    end = max(start, int(payload.char_end))
+    conn.execute(
+        """
+        INSERT INTO reading_notes (
+            id, user_id, book_id, chapter_id, chapter_number,
+            quote, note, char_start, char_end, color, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            note_id,
+            user["id"],
+            book_id,
+            chapter_id,
+            int(ch["chapter_number"]),
+            payload.quote.strip(),
+            payload.note.strip(),
+            start,
+            end,
+            color,
+            now,
+            now,
+        ),
+    )
+    book = conn.execute("SELECT title FROM books WHERE id = ?", (book_id,)).fetchone()
+    return {
+        "note": {
+            "id": note_id,
+            "book_id": book_id,
+            "book_title": book["title"] if book else "",
+            "chapter_id": chapter_id,
+            "chapter_number": int(ch["chapter_number"]),
+            "chapter_title": ch["title"],
+            "quote": payload.quote.strip(),
+            "note": payload.note.strip(),
+            "char_start": start,
+            "char_end": end,
+            "color": color,
+            "created_at": now,
+            "updated_at": now,
+        }
+    }
+
+
+@app.put("/api/notes/{note_id}")
+def update_note(
+    note_id: str,
+    payload: UpdateNoteRequest,
+    conn: sqlite3.Connection = Depends(get_db),
+    user: dict = Depends(get_required_user),
+):
+    existing = conn.execute(
+        "SELECT id FROM reading_notes WHERE id = ? AND user_id = ?",
+        (note_id, user["id"]),
+    ).fetchone()
+    if not existing:
+        raise HTTPException(status_code=404, detail="Note not found.")
+    color = payload.color.strip().lower()
+    if color not in _ALLOWED_NOTE_COLORS:
+        color = "amber"
+    now = utc_now_iso()
+    conn.execute(
+        "UPDATE reading_notes SET note = ?, color = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+        (payload.note.strip(), color, now, note_id, user["id"]),
+    )
+    return {"updated": True, "id": note_id, "note": payload.note.strip(), "color": color, "updated_at": now}
+
+
+@app.delete("/api/notes/{note_id}")
+def delete_note(
+    note_id: str,
+    conn: sqlite3.Connection = Depends(get_db),
+    user: dict = Depends(get_required_user),
+):
+    res = conn.execute(
+        "DELETE FROM reading_notes WHERE id = ? AND user_id = ?",
+        (note_id, user["id"]),
+    )
+    if res.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Note not found.")
+    return {"deleted": True, "id": note_id}
+
+
+# --- Spoiler-Safe Book Recap & Character Tracker ---
+
+@app.post("/api/books/{book_id}/recap")
+async def api_book_recap(
+    book_id: str,
+    payload: RecapRequest = RecapRequest(),
+    x_session_token: str | None = Header(default=None),
+    authorization: str | None = Header(default=None),
+):
+    token = extract_bearer_token(x_session_token, authorization)
+    with db_session() as conn:
+        user = resolve_user_from_token(conn, token)
+        try:
+            ctx = prepare_recap_context(conn, user["id"] if user else None, book_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    return await generate_book_recap(
+        ctx=ctx,
+        language=payload.language,
+        requested_provider=payload.provider,
+        ollama_base_url=payload.ollama_base_url,
+        ollama_model=payload.ollama_model,
+        gemini_api_key=payload.gemini_api_key,
+        openai_api_key=payload.openai_api_key,
+    )
+
+
+# --- Background Import Jobs with Live SSE Progress ---
+
+@app.post("/api/jobs/upload-book", status_code=202)
+async def start_upload_book_job(
+    file: UploadFile = File(...),
+    title: str = Form(default=""),
+    author: str = Form(default="Uploaded Author"),
+    genre: str = Form(default="Uploaded Book"),
+    description: str = Form(default=""),
+    user: dict | None = Depends(get_optional_user),
+):
+    filename = file.filename or "book.txt"
+    if not filename.lower().endswith(ALLOWED_BOOK_EXTENSIONS):
+        raise HTTPException(
+            status_code=400,
+            detail="Unsupported file type. Upload a .pdf, .epub, .txt, or .md file.",
+        )
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(raw_bytes) > MAX_BOOK_UPLOAD_BYTES:
+        raise HTTPException(status_code=413, detail="Uploaded file exceeds the 50 MB limit.")
+
+    job_id = job_manager.start_upload_job(
+        user_id=user["id"] if user else None,
+        filename=filename,
+        raw_bytes=raw_bytes,
+        title=title,
+        author=author,
+        genre=genre,
+        description=description,
+        media_dir=_get_media_dir(),
+    )
+    return {"job_id": job_id}
+
+
+@app.post("/api/jobs/import-gutenberg", status_code=202)
+async def start_gutenberg_job(
+    payload: GutenbergImportRequest,
+    user: dict | None = Depends(get_optional_user),
+):
+    job_id = job_manager.start_gutenberg_job(
+        user_id=user["id"] if user else None,
+        gid=payload.gutenberg_id,
+        title=payload.title,
+        author=payload.author,
+        genre=payload.genre,
+        covers_dir=COVERS_DIR,
+        media_dir=_get_media_dir(),
+    )
+    return {"job_id": job_id}
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job_status(job_id: str):
+    job = job_manager.get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return job
+
+
+@app.get("/api/jobs/{job_id}/stream")
+async def stream_job_status(job_id: str):
+    if not job_manager.get_job(job_id):
+        raise HTTPException(status_code=404, detail="Job not found.")
+
+    async def _gen():
+        last_sig: tuple | None = None
+        for _ in range(1200):  # max ~3 minutes
+            job = job_manager.get_job(job_id)
+            if not job:
+                yield f"event: error\ndata: {json.dumps({'error': 'Job expired'})}\n\n"
+                return
+            sig = (job["status"], job["stage"], job["percent"], job["message"])
+            if sig != last_sig:
+                last_sig = sig
+                if job["status"] == "done":
+                    yield f"event: done\ndata: {json.dumps(job)}\n\n"
+                    return
+                if job["status"] == "error":
+                    yield f"event: error\ndata: {json.dumps(job)}\n\n"
+                    return
+                yield f"event: progress\ndata: {json.dumps(job)}\n\n"
+            await asyncio.sleep(0.15)
+        yield f"event: error\ndata: {json.dumps({'error': 'Job stream timed out.'})}\n\n"
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+# --- RAG Evaluation Benchmark ---
+
+@app.get("/api/eval/benchmark")
+async def api_rag_benchmark(top_k: int = Query(default=5, ge=1, le=10)):
+    def _run() -> dict:
+        with db_session() as conn:
+            return run_rag_benchmark(conn, top_k=top_k)
+
+    return await asyncio.to_thread(_run)
 
 
 def _save_history(
