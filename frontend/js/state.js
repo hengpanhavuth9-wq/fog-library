@@ -36,6 +36,7 @@ export const state = {
   librarySort: "default",
 
   theme: localStorage.getItem("fog_theme") || "dark",
+  bgStyle: localStorage.getItem("fog_bg_style") || "art", // art | mist | minimal
   language: localStorage.getItem("fog_language") || "English",
   retrievalMode: localStorage.getItem("fog_retrieval_mode") || "hybrid",
 

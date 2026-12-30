@@ -103,6 +103,10 @@ export function bookCover(book) {
 }
 
 let starterCache = null;
+export function forceRefreshStarters() {
+  starterCache = null;
+}
+
 function pickStarterQuestions() {
   const scoped = state.scopedBookDetail?.book?.suggested_questions;
   if (scoped?.length) return scoped.slice(0, 2);
@@ -121,6 +125,7 @@ function pickStarterQuestions() {
 
 export function renderHeaderAndAccount() {
   document.documentElement.setAttribute("data-theme", state.theme);
+  document.documentElement.setAttribute("data-bg", state.bgStyle || "art");
   $("langPillText").textContent = state.language === "Khmer" ? "ខ្មែរ" : "EN";
   $("retrievalModeSelect").value = state.retrievalMode;
   $("navBooksCount").textContent = String(state.books.length);
@@ -311,12 +316,29 @@ export function renderChatView(handlers) {
     }
     for (const item of shelf) {
       const book = state.books.find((b) => b.id === item.book_id) || item;
-      const card = el("button", "shelf-card");
-      card.type = "button";
+      const card = el("div", "shelf-card");
+      card.setAttribute("role", "button");
+      card.tabIndex = 0;
       card.title = `${item.title} — ${item.last_read_at ? `continue Ch. ${item.last_chapter_number}` : "start reading"}`;
       card.onclick = () => (item.last_read_at ? handlers.onOpenBookLastRead(item) : handlers.onOpenBook(item.book_id));
+      card.onkeydown = (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          card.click();
+        }
+      };
+      const coverWrap = el("div", "shelf-cover-wrap");
+      coverWrap.append(bookCover(book));
+      const askChip = el("button", "shelf-ask-chip", "Ask AI");
+      askChip.type = "button";
+      askChip.title = `Ask AI about ${item.title}`;
+      askChip.onclick = (e) => {
+        e.stopPropagation();
+        handlers.onScopeBookAndChat(item.book_id);
+      };
+      coverWrap.append(askChip);
       card.append(
-        bookCover(book),
+        coverWrap,
         el("strong", "shelf-title", item.title),
         el("span", "shelf-meta", item.last_read_at ? `Ch. ${item.last_chapter_number} of ${item.chapter_count}` : item.author)
       );

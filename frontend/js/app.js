@@ -4,6 +4,7 @@ import { api, getToken, setToken } from "./api.js";
 import {
   $,
   el,
+  forceRefreshStarters,
   renderBenchmarkTable,
   renderChatView,
   renderComposerControls,
@@ -25,6 +26,18 @@ let activeBookmarkBookId = null;
 let activeNotesTab = "chapter";
 let selectedNoteColor = "amber";
 let pendingSelection = null;
+let toastTimer = null;
+
+function showToast(message) {
+  const banner = $("toastBanner");
+  if (!banner) return;
+  banner.textContent = message;
+  banner.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    banner.hidden = true;
+  }, 2200);
+}
 
 // Browser read-aloud TTS state
 let ttsQueue = [];
@@ -667,12 +680,74 @@ function bindEvents() {
   $("libAddBookBtn").onclick = openAddBookModal;
   $("composerPlusBtn").onclick = openAddBookModal;
 
-  // Bottom sidebar actions: Theme, Settings, Account
+  // Bottom sidebar actions: Backdrop, Theme, Settings, Account
+  const BG_CYCLE = [
+    ["art", "Backdrop: Fog Art"],
+    ["mist", "Backdrop: Ambient Mist"],
+    ["minimal", "Backdrop: Minimal"],
+  ];
+  $("bgToggleBtn").onclick = () => {
+    const idx = BG_CYCLE.findIndex(([k]) => k === state.bgStyle);
+    const [nextKey, label] = BG_CYCLE[(idx + 1) % BG_CYCLE.length];
+    state.bgStyle = nextKey;
+    localStorage.setItem("fog_bg_style", nextKey);
+    renderHeaderAndAccount();
+    showToast(label);
+  };
+
   $("themeToggleBtn").onclick = () => {
     state.theme = state.theme === "dark" ? "light" : "dark";
     localStorage.setItem("fog_theme", state.theme);
     renderHeaderAndAccount();
+    showToast(state.theme === "dark" ? "Theme: Dark" : "Theme: Light");
   };
+
+  $("shufflePromptsBtn").onclick = () => {
+    forceRefreshStarters();
+    renderChatView(handlers);
+  };
+
+  // Global drag-and-drop book upload
+  let dragDepth = 0;
+  const overlay = $("dropOverlay");
+  const hasFiles = (e) => e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+  window.addEventListener("dragenter", (e) => {
+    if ($("appShell").hidden || !hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth += 1;
+    overlay.hidden = false;
+  });
+  window.addEventListener("dragover", (e) => {
+    if ($("appShell").hidden || !hasFiles(e)) return;
+    e.preventDefault();
+  });
+  window.addEventListener("dragleave", () => {
+    if (dragDepth <= 0) return;
+    dragDepth -= 1;
+    if (dragDepth === 0) overlay.hidden = true;
+  });
+  window.addEventListener("drop", (e) => {
+    if ($("appShell").hidden || !hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth = 0;
+    overlay.hidden = true;
+    const file = e.dataTransfer.files?.[0];
+    if (!file) return;
+    if (!/\.(pdf|epub|txt|md|markdown)$/i.test(file.name)) {
+      showToast("Drop a .pdf, .epub, .txt, or .md file");
+      return;
+    }
+    openAddBookModal();
+    setAddBookTab("upload");
+    try {
+      const dt = new DataTransfer();
+      dt.items.add(file);
+      $("uploadFileInput").files = dt.files;
+      showToast(`Ready to upload ${file.name}`);
+    } catch {
+      showToast("Select the file in the Upload box");
+    }
+  });
 
   $("openSettingsBtn").onclick = async () => {
     await refreshProviders();
@@ -1021,6 +1096,7 @@ function bindEvents() {
         pendingSelection = null;
         await loadNotesForReader();
         renderReaderView(handlers);
+        showToast("Passage highlighted");
       } catch (err) {
         alert(err.message);
       }
@@ -1288,6 +1364,7 @@ function bindEvents() {
 
 async function init() {
   document.documentElement.setAttribute("data-theme", state.theme);
+  document.documentElement.setAttribute("data-bg", state.bgStyle || "art");
   bindEvents();
   if (getToken()) {
     try {
