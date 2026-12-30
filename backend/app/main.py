@@ -5,11 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import mimetypes
 import re
 import shutil
 import sqlite3
 import time
 import uuid
+
+# Windows Python omits .webp by default, which causes Starlette to emit octet-stream
+mimetypes.add_type("image/webp", ".webp")
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
